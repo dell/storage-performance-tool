@@ -147,7 +147,6 @@ fn unsupported_workloads_fail_before_creating_steps() {
         "--item-output-delay=2",
         "--load-op-limit-fail-rate=true",
         "--load-op-output-duplicates=true",
-        "--load-op-recycle-content-update=true",
         "--load-op-wait-finish=false",
         "--output-metrics-threshold=2",
     ] {

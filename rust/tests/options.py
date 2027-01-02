@@ -515,8 +515,6 @@ def tags_need_a_step_of_their_own(run, work):
             ("storage.object.tagging.tags.bad cannot be in an XML document", "update", items, *tagging(bad="a<b"))):
         r = run(engine(op, 3, *tagging(a=1), *args), objects=objects)
         assert r.code == 2 and text in r.output and not r.seen, (text, r.code, r.output)
-    r = run(engine("update", 3, items), objects=objects)
-    assert r.code == 2 and "load.op.type=update only replaces the tags of objects" in r.output and not r.seen, r.output
     r = run(mixed.script(work, {"get": 50, "put": 50}, {}, "--load-op-limit-count=10", *tagging(a=1), pool=items.partition("=")[2]),
             objects=objects)
     assert r.code == 1 and "object tagging is not supported for mixed steps" in r.output and not r.seen, r.output

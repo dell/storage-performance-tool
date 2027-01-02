@@ -7,6 +7,7 @@ pub mod delete;
 pub mod list;
 pub mod multipart;
 mod options;
+pub mod pieces;
 pub mod range;
 #[cfg(feature = "rdma")]
 pub mod rdma;
@@ -352,6 +353,8 @@ pub enum RequestError {
     Listing(&'static str),
     /// An answer to a ranged read that does not have exactly that range.
     Range(&'static str),
+    /// The content of an object is not what it should be, from this byte on.
+    Differs(u64),
     /// The object has no such range, so nothing was requested.
     NoRange(&'static str),
     /// Objects that a request for several was not able to delete, and why.
@@ -406,6 +409,12 @@ impl fmt::Display for RequestError {
             Self::WrongSize => f.write_str("the object has another size than in its manifest"),
             Self::Listing(reason) => write!(f, "invalid object listing, {reason}"),
             Self::Range(reason) => write!(f, "invalid answer to a ranged read, {reason}"),
+            Self::Differs(at) => {
+                write!(
+                    f,
+                    "the object has other content than it should from byte {at} on"
+                )
+            }
             Self::NoRange(reason) => write!(f, "no range to read, {reason}"),
             Self::Delete(reason) => f.write_str(reason),
             Self::NoUpload => f.write_str("the answer does not name the upload that it started"),

@@ -125,19 +125,6 @@ pub(crate) fn requests(
     })
 }
 
-/// Say in the log in `dir` that a load with these settings has no parts.
-pub(crate) fn note(
-    dir: &Path,
-    id: &str,
-    settings: &Value,
-    op: OpType,
-    kind: StepKind,
-) -> Result<(), &'static str> {
-    let note = Settings::note(settings, op, kind);
-    let notes = note.map(|note| ("INFO", note));
-    artifacts::note(dir, id, notes.as_slice()).map_err(|_| "cannot write the notes of the step")
-}
-
 /// What all lanes of a load share.
 struct Shared {
     step: Arc<Step>,

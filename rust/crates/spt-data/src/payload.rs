@@ -1,5 +1,10 @@
 //! The bytes of new objects.
-use crate::{CHUNK_SIZE, SeedRingBuffer, generate_data, xor_shift};
+use crate::items::{ItemError, fixed_size, integer, setting};
+use crate::{
+    CHUNK_SIZE, DEFAULT_LAYER_SIZE, DEFAULT_SEED, Layers, SeedRingBuffer, generate_data, layers,
+};
+use serde_json::Value;
+use std::{fs::File, io::Read};
 
 /// A prepared CREATE body. Keep the lane's scratch unchanged until the
 /// request has consumed it. Contiguous unstamped data stays in the ring.
@@ -48,15 +53,7 @@ impl Content {
                 scratch.extend_from_slice(ring.slice_at(0, size - scratch.len()));
             }
         } else {
-            // CachedDataInput derives a nonzero layer from the first eight
-            // bytes of the actual initial layer, including zero fill.
-            let initial = ring
-                .slice_at(0, 8)
-                .try_into()
-                .map_err(|_| "layer too small for derived seed")?;
-            let seed = (xor_shift(u64::from_be_bytes(initial)).wrapping_shl(layer as u32)
-                ^ layer as u64)
-                .swap_bytes();
+            let seed = layers::seed(ring, layer).ok_or("layer too small for derived seed")?;
             scratch.resize(ring.len(), 0);
             generate_data(scratch, seed, ring.compressibility());
             scratch.rotate_left(start);
@@ -66,15 +63,130 @@ impl Content {
             }
         }
         if let Some(hash) = stamp {
-            for (i, chunk) in scratch.chunks_mut(CHUNK_SIZE).enumerate() {
-                let mut bytes = [0; 16];
-                bytes[..8].copy_from_slice(&hash.to_be_bytes());
-                bytes[8..]
-                    .copy_from_slice(&offset.wrapping_add((i * CHUNK_SIZE) as u64).to_be_bytes());
-                let n = chunk.len().min(bytes.len());
-                chunk[..n].copy_from_slice(&bytes[..n]);
-            }
+            self::stamp(scratch, hash, offset);
         }
         Ok((scratch, PreparedPayload(None)))
     }
+}
+
+/// Make each chunk of the data of an object different from any other. `offset`
+/// is where they begin in the data of the step.
+pub(crate) fn stamp(data: &mut [u8], hash: u64, offset: u64) {
+    for (i, chunk) in data.chunks_mut(CHUNK_SIZE).enumerate() {
+        let mut bytes = [0; 16];
+        bytes[..8].copy_from_slice(&hash.to_be_bytes());
+        bytes[8..].copy_from_slice(&offset.wrapping_add((i * CHUNK_SIZE) as u64).to_be_bytes());
+        let n = chunk.len().min(bytes.len());
+        chunk[..n].copy_from_slice(&bytes[..n]);
+    }
+}
+
+enum Initial {
+    Seed(u64),
+    File(String),
+}
+
+/// The settings about the bytes of objects, those of `item.data.input` and
+/// `item.data.dedupable`.
+pub struct DataInput {
+    initial: Initial,
+    /// Of a layer.
+    size: usize,
+    /// How many further layers are kept.
+    cache: usize,
+    compressibility: f64,
+    dedupable: bool,
+}
+
+impl DataInput {
+    pub fn parse(config: &Value) -> Result<Self, String> {
+        let data = &config["item"]["data"];
+        let input = &data["input"];
+        let layer = &input["layer"];
+        let size = fixed_size(&layer["size"], DEFAULT_LAYER_SIZE)
+            .ok_or("invalid item.data.input.layer.size")?;
+        let cache = integer(&layer["cache"], 16)?;
+        let cache = usize::try_from(cache).ok().filter(|cache| *cache > 0);
+        let seed = match &input["seed"] {
+            Value::Null => DEFAULT_SEED,
+            Value::String(s) => {
+                i64::from_str_radix(s, 16).map_err(|_| "invalid item.data.input.seed")? as u64
+            }
+            _ => return Err("item.data.input.seed must be a hexadecimal string".into()),
+        };
+        let compressibility = match &input["compressibility"] {
+            Value::Null => 0.,
+            v => v
+                .as_f64()
+                .ok_or("invalid item.data.input.compressibility")?,
+        };
+        let dedupable = match &data["dedupable"] {
+            Value::Null => true,
+            v => v.as_bool().ok_or("invalid item.data.dedupable")?,
+        };
+        let initial = match setting(&input["file"], "")? {
+            "" => Initial::Seed(seed),
+            file => Initial::File(file.to_owned()),
+        };
+        if matches!(initial, Initial::File(_)) && !dedupable {
+            return Err(
+                "item.data.dedupable=false needs generated data, without an item.data.input.file"
+                    .into(),
+            );
+        }
+        SeedRingBuffer::validate(size, compressibility).map_err(|e| e.to_string())?;
+        Ok(Self {
+            initial,
+            size,
+            cache: cache.ok_or("item.data.input.layer.cache must be positive")?,
+            compressibility,
+            dedupable,
+        })
+    }
+
+    pub fn is_dedupable(&self) -> bool {
+        self.dedupable
+    }
+
+    /// The initial layer.
+    pub(crate) fn ring(&self) -> Result<SeedRingBuffer, ItemError> {
+        match &self.initial {
+            Initial::Seed(seed) => {
+                let (size, zeros) = (self.size, self.compressibility);
+                SeedRingBuffer::new(*seed, size, zeros, self.dedupable)
+                    .map_err(|e| ItemError::Configuration(e.to_string()))
+            }
+            Initial::File(path) => read(path, self.size)
+                .map(|data| SeedRingBuffer::of(data, self.compressibility))
+                .map_err(|reason| {
+                    ItemError::Inventory(format!("cannot use item.data.input.file, {reason}"))
+                }),
+        }
+    }
+
+    /// All layers, for operations on objects that exist already.
+    pub fn layers(&self) -> Result<Layers, ItemError> {
+        Ok(Layers::new(self.ring()?, self.cache)?)
+    }
+}
+
+/// The first `size` bytes of a file, which are repeated if it has fewer.
+fn read(path: &str, size: usize) -> Result<Vec<u8>, String> {
+    let open = File::open(path).and_then(|file| Ok((file.metadata()?, file)));
+    let (about, file) = open.map_err(|e| format!("which cannot be opened ({})", e.kind()))?;
+    if !about.is_file() {
+        return Err("which is not a regular file".into());
+    }
+    let mut data = Vec::new();
+    data.try_reserve_exact(size)
+        .map_err(|_| "as there is no memory for it")?;
+    (file.take(size as u64).read_to_end(&mut data))
+        .map_err(|e| format!("which cannot be read ({})", e.kind()))?;
+    if data.is_empty() {
+        return Err("which is empty".into());
+    }
+    while data.len() < size {
+        data.extend_from_within(..(size - data.len()).min(data.len()));
+    }
+    Ok(data)
 }

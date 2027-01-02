@@ -2,6 +2,7 @@
 pub(crate) mod buckets;
 pub(crate) mod by_bucket;
 pub(crate) mod carrier;
+pub(crate) mod cells;
 pub(crate) mod deletes;
 pub(crate) mod files;
 pub(crate) mod gone;
@@ -19,6 +20,7 @@ pub(crate) mod pace;
 pub(crate) mod paths;
 pub(crate) mod ranges;
 pub(crate) mod selecting;
+pub(crate) mod serial;
 pub(crate) mod special;
 pub(crate) mod split;
 pub(crate) mod stages;
@@ -26,7 +28,7 @@ pub(crate) mod tables;
 use serde_json::Value;
 use spt_api::Publisher;
 use spt_core::{OpType, StepKind, versions};
-use spt_data::{Items, SizeBounds};
+use spt_data::{Items, SizeBounds, State};
 use spt_driver_s3::{Client, ClientConfig, RequestError};
 use spt_engine::{Connection, Failure, Sample, Stop, Workload};
 use spt_metrics::native::{Meters, StepMetrics};
@@ -66,8 +68,15 @@ pub struct Plan {
     /// Only if the load repeats its objects and has none of its own ways to
     /// choose the next one.
     pub gone: Option<gone::Gone>,
+    /// Only if the load also changes what its objects have.
+    pub serial: Option<serial::Serial>,
+    /// Objects that come again get new content, and [Self::gone] tells when.
+    pub renews: bool,
     /// Only for reads of a part of each object.
     pub ranges: Option<ranges::Ranges>,
+    /// Only for operations on the cells or some ranges of each object, for
+    /// other updates of its data, and for reads that compare it.
+    pub cells: Option<cells::Cells>,
     /// Only for a step that deletes many objects with one request.
     pub deletes: Option<deletes::Deletes>,
     /// Only for a step that measures the pages of a listing.
@@ -143,6 +152,25 @@ impl Plan {
         let name = listed_name(path, self.mock_root.as_deref());
         self.items
             .write_row(&mut *output.lock().unwrap(), row, name, size)
+            .map_err(|_| Failure::Fatal("cannot persist item handoff".into()))
+    }
+
+    /// Likewise for an object that has this `state` now.
+    fn keep_state(
+        &self,
+        output: &Mutex<BufWriter<File>>,
+        index: u64,
+        row: u64,
+        path: &str,
+        state: &State,
+    ) -> Result<(), Failure> {
+        if self.latest.is_some() {
+            self.repeated(index, row, true);
+            return Ok(());
+        }
+        let name = listed_name(path, self.mock_root.as_deref());
+        self.items
+            .write_state(&mut *output.lock().unwrap(), row, name, state)
             .map_err(|_| Failure::Fatal("cannot persist item handoff".into()))
     }
 
@@ -399,6 +427,21 @@ impl Connection for Lane {
         std::mem::forget(unfinished);
         Ok(sample)
     }
+}
+
+/// Say in the log in `dir` what a load with these settings does not do although
+/// they ask for it.
+pub(crate) fn note(
+    dir: &Path,
+    id: &str,
+    settings: &Value,
+    op: OpType,
+    kind: StepKind,
+) -> Result<(), &'static str> {
+    let whole = split::Settings::note(settings, op, kind);
+    let notes = whole.map(|note| ("INFO", note)).into_iter();
+    let notes: Vec<_> = notes.chain(cells::note(settings, op)).collect();
+    crate::artifacts::note(dir, id, &notes).map_err(|_| "cannot write the notes of the step")
 }
 
 /// Connect for the next request. If this fails, so does the request.

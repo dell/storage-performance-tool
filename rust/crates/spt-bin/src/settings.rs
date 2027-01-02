@@ -128,27 +128,17 @@ pub fn verify(v: &Value, trusted: bool, kind: StepKind) -> Result<(), String> {
     {
         return Err("distributed execution is unavailable in this native build".into());
     }
-    for key in [
-        "/item/data/input/file",
-        "/item/data/ranges/fixed",
-        "/item/data/ranges/concat",
-    ] {
-        if let Some(value) = v.pointer(key)
-            && !value.is_null()
-            && value != ""
-        {
-            return Err(format!("unsupported native setting {key}"));
-        }
+    let concat = &v["item"]["data"]["ranges"]["concat"];
+    if !concat.is_null() && concat != "" {
+        return Err("unsupported native setting /item/data/ranges/concat".into());
     }
     // Only reads of ranges can be repeated.
     if v["load"]["op"]["retry"] == true && spt_core::range::Policy::from_config(v)?.is_none() {
         return Err("unsupported native setting /load/op/retry".into());
     }
     for key in [
-        "/item/data/verify",
         "/load/op/limit/fail/rate",
         "/load/op/output/duplicates",
-        "/load/op/recycle/content/update",
         "/output/metrics/trace/persist",
         "/output/metrics/timing/persist",
     ] {
@@ -172,9 +162,6 @@ pub fn verify(v: &Value, trusted: bool, kind: StepKind) -> Result<(), String> {
     if v["load"]["op"]["wait"]["finish"] == false {
         return Err("native runs require load.op.wait.finish".into());
     }
-    if v["item"]["data"]["ranges"]["random"] != 0 {
-        return Err("native range operation unavailable".into());
-    }
     if !trusted {
         if v["item"]["data"]["input"]["layer"]["size"] != "4MB"
             || v["storage"]["driver"]["limit"]["concurrency"]
@@ -187,13 +174,16 @@ pub fn verify(v: &Value, trusted: bool, kind: StepKind) -> Result<(), String> {
             return Err("node request exceeds native worker resource limits".into());
         }
         let deletes = &v["load"]["op"]["delete"]["input"]["file"];
+        let data = &v["item"]["data"]["input"]["file"];
         // A node request cannot choose a host file, reuse daemon credentials
         // against another endpoint, or cause outbound traffic.
         if v["storage"]["driver"]["type"] != "dummy-mock"
             || !v["item"]["input"]["file"].is_null()
             || !v["item"]["output"]["file"].is_null()
             || spt_core::has_users(v)
-            || !(deletes.is_null() || deletes == "")
+            || [deletes, data]
+                .iter()
+                .any(|file| !file.is_null() && **file != "")
             || !v["run"]["scenario"].is_null()
         {
             return Err("node requests support inline mock scenarios without host files".into());

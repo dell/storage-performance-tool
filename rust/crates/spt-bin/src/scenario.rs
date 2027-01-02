@@ -5,10 +5,11 @@ use crate::{
         buckets::Targets,
         by_bucket::{self, Located},
         carrier::Carrier,
-        deletes as removal,
+        cells, deletes as removal,
         gone::Gone,
         integrity, listing, mixed, pace, ranges,
         selecting::Selecting,
+        serial::{Serial, Serially},
         split, stages,
         tables::Tables,
     },
@@ -196,6 +197,9 @@ struct ValidatedLoad {
     integrity: Option<integrity::Settings>,
     mixed: Option<mixed::Settings>,
     ranges: Option<ranges::Settings>,
+    cells: Option<cells::Settings>,
+    /// Its objects get other content each time that they come again.
+    renews: bool,
     split: Option<split::Settings>,
     deletes: Option<removal::Settings>,
     op: OpType,
@@ -628,6 +632,8 @@ impl ValidatedLoad {
         driver::tables::validate(v, op, kind)?;
         metrics = driver::buckets::measure(metrics, v)?;
         let ranges = ranges::Settings::parse(v, op, kind)?;
+        let cells = cells::Settings::parse(v, op, kind)?;
+        let renews = cells::renews(v, op, kind)?;
         let split = split::Settings::parse(v, op, kind)?;
         let deletes = removal::Settings::parse(v, op, kind)?;
         let mut integrity = integrity::Settings::parse(v, op, kind)?;
@@ -791,6 +797,8 @@ impl ValidatedLoad {
             integrity,
             mixed,
             ranges,
+            cells,
+            renews,
             split,
             deletes,
             op,
@@ -881,6 +889,7 @@ impl ValidatedStep {
         let mut views = Vec::new();
         let passed_on = self.loads.last().is_some_and(|load| load.listed);
         let tags = self.loads.iter().any(|load| load.tags);
+        let updates = self.loads.iter().any(ValidatedLoad::updates);
         // Whether an earlier load of a pipeline looks at their buckets.
         let mut trusted = false;
         for load in self.loads {
@@ -915,9 +924,10 @@ impl ValidatedStep {
             }
             if place.hands_over() && place.index == 0 {
                 // They are taken from the end.
-                let told = match load.plan.files {
-                    Some(_) => Some(Told::Sizes),
-                    None => versions.then_some(Told::Versions),
+                let told = Told {
+                    versions,
+                    sizes: load.plan.files.is_some(),
+                    states: updates,
                 };
                 views = load.plan.items.share(n - 1, told);
                 views.reverse();
@@ -962,7 +972,13 @@ impl ValidatedLoad {
     fn uses_buffers(&self) -> bool {
         let planned = self.target.as_ref().and_then(|target| target.planned());
         planned.is_some_and(|paths| paths.rdma.is_some())
+            && self.cells.is_none()
             && matches!(self.op, OpType::Create | OpType::Read)
+    }
+
+    /// Whether it changes the data of objects.
+    fn updates(&self) -> bool {
+        self.op == OpType::Update && self.cells.is_some()
     }
 
     /// None if there is nothing to do. `handed` are the objects that the load
@@ -985,6 +1001,8 @@ impl ValidatedLoad {
             integrity,
             mixed,
             ranges,
+            cells,
+            renews,
             split,
             deletes,
             op,
@@ -1032,6 +1050,11 @@ impl ValidatedLoad {
             }
             return Ok(None);
         }
+        if cells.as_ref().is_some_and(cells::Settings::needs_data) && items.is_manifest() {
+            return Err("an integrity manifest does not say what its objects have, so item.data.verify=true and updates of their data need an item list".into());
+        }
+        let updates = op == OpType::Update && cells.is_some();
+        let cells = cells.map(cells::Settings::open).transpose()?;
         let deletes = deletes
             .map(|settings| removal::Deletes::new(settings, &items, stop))
             .transpose()
@@ -1064,6 +1087,14 @@ impl ValidatedLoad {
         if let Some(split) = split {
             payloads.split = split.fit(&payloads.sizes)?;
         }
+        if let Some(cells) = &cells {
+            if payloads.split.is_some() && cells.is_ranged() {
+                return Err("item.data.ranges.threshold cannot divide reads that have item.data.ranges.random or item.data.ranges.fixed".into());
+            }
+            // RDMA moves no parts of objects.
+            let sizes = payloads.sizes.iter_mut();
+            sizes.for_each(|(op, _)| *op = OpType::Stat);
+        }
         let target = target
             .map(|t| {
                 let buckets = Targets::of(&items, op, mix.as_ref()).map_err(|e| {
@@ -1092,17 +1123,17 @@ impl ValidatedLoad {
         });
         // A later operation on an object needs to know its version.
         let passes_on = mix.as_ref().is_some_and(mixed::Mix::passes_on);
-        let told = if versions && (repeats || passes_on) {
-            Some(Told::Versions)
-        } else {
+        let told = Told {
+            versions: versions && (repeats || passes_on),
             // So does the list of files that repeat.
-            let lists = files && repeats && output.is_some();
-            lists.then_some(Told::Sizes)
+            sizes: files && repeats && output.is_some(),
+            states: repeats && (renews || updates),
         };
         let alone = !place.handed() && !place.hands_over();
         let items = match told {
-            Some(_) if alone => items.share(0, told).remove(0),
-            _ => items,
+            _ if !alone => items,
+            Told::NOTHING => items,
+            told => items.share(0, told).remove(0),
         };
         let mut listing = listing;
         let place = items.listed().filter(|_| integrity.is_none());
@@ -1118,9 +1149,16 @@ impl ValidatedLoad {
             ))
         });
         let rows = items.len().filter(|_| repeats && stage.is_none());
+        // New objects never come again.
+        let renews = renews && repeats;
+        let changes = renews || updates;
+        let turns = if changes { Gone::counted } else { Gone::later };
         let plan = Plan {
-            gone: rows.filter(|_| ranges.is_none()).map(Gone::later),
+            gone: rows.filter(|_| ranges.is_none()).map(turns),
+            serial: rows.filter(|_| changes).map(Serial::new),
+            renews,
             ranges,
+            cells,
             shards,
             split: payloads.split.map(split::Split::new),
             parts: split,
@@ -1292,7 +1330,7 @@ impl PreparedStep {
             artifacts::note(&directory, &id, &tables.introduction())
                 .map_err(|_| "cannot write the notes of the step")?;
         }
-        split::note(&directory, &id, &redacted, plan.op, kind)?;
+        driver::note(&directory, &id, &redacted, plan.op, kind)?;
         let listing = evidence.as_ref().and_then(|e| e.listing.as_ref());
         if let Some((listing, client)) = listing.zip(client.as_ref()) {
             let notes = listing.seed(&client.apart(), limits.concurrency, cancel)?;
@@ -1530,6 +1568,18 @@ impl Alone<'_> {
         }
         if step.plan.ranges.is_some() {
             let work = ranges::Ranged(work, step.plan.clone());
+            return by_bucket::run(step, Arc::new(work), limits, control);
+        }
+        if step.plan.cells.is_some() {
+            let work = Arc::new(cells::Parted(work, step.plan.clone()));
+            if step.plan.serial.is_some() {
+                let work = Serially(work, step.plan.clone());
+                return by_bucket::run(step, Arc::new(work), limits, control);
+            }
+            return by_bucket::run(step, work, limits, control);
+        }
+        if step.plan.serial.is_some() {
+            let work = Serially(work, step.plan.clone());
             return by_bucket::run(step, Arc::new(work), limits, control);
         }
         if step.plan.shards.is_some() {

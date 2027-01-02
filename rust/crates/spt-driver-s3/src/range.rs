@@ -140,7 +140,7 @@ impl Visitor for Reply {
     }
 }
 
-fn trim(mut value: &[u8]) -> &[u8] {
+pub(super) fn trim(mut value: &[u8]) -> &[u8] {
     while let [b' ' | b'\t', rest @ ..] | [rest @ .., b' ' | b'\t'] = value {
         value = rest;
     }
@@ -155,21 +155,27 @@ fn number(value: &[u8]) -> Option<u64> {
     i64::try_from(n).is_ok().then_some(n)
 }
 
-/// The size in a Content-Range if that is `bytes FIRST-LAST/SIZE` of `span`. It
-/// can be unknown, or another one than that of the object in the item list.
-fn names(value: &[u8], span: Span) -> Option<Option<u64>> {
-    let (unit, rest) = value.split_at_checked(6)?;
+/// The range in a Content-Range, `bytes FIRST-LAST/SIZE`, and the size of the
+/// object. That can be unknown.
+pub(super) fn content_range(value: &[u8]) -> Option<(Span, Option<u64>)> {
+    let (unit, rest) = trim(value).split_at_checked(6)?;
     let dash = rest.iter().position(|b| *b == b'-')?;
     let slash = rest.iter().position(|b| *b == b'/').filter(|i| *i > dash)?;
     let size = match &rest[slash + 1..] {
         b"*" => None,
         size => Some(number(size)?),
     };
-    let fits = unit.eq_ignore_ascii_case(b"bytes ")
-        && number(&rest[..dash])? == span.first()
-        && number(&rest[dash + 1..slash])? == span.last()
-        && size.is_none_or(|size| size > span.last());
-    fits.then_some(size)
+    let (first, last) = (number(&rest[..dash])?, number(&rest[dash + 1..slash])?);
+    let span = Span::new(first, last.checked_sub(first)?.checked_add(1)?)?;
+    let fits = unit.eq_ignore_ascii_case(b"bytes ") && size.is_none_or(|size| size > last);
+    fits.then_some((span, size))
+}
+
+/// The size in a Content-Range for this `span`. It can be another one than that
+/// of the object in the item list.
+fn names(value: &[u8], span: Span) -> Option<Option<u64>> {
+    let (found, size) = content_range(value)?;
+    (found == span).then_some(size)
 }
 
 impl Client {

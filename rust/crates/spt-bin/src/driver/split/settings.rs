@@ -1,5 +1,5 @@
 //! Which objects a load stores or reads in parts.
-use crate::driver::special;
+use crate::driver::{cells, special};
 use serde_json::Value;
 use spt_core::{OpType, StepKind, range::Policy};
 use spt_data::SizeBounds;
@@ -45,7 +45,7 @@ fn whole(v: &Value, op: OpType) -> Option<&'static str> {
         None
     } else if !has_content(v) {
         Some("these reads do not ask for the content of objects")
-    } else if spt_core::in_metadata_mode(v) {
+    } else if spt_core::in_metadata_mode(v) || cells::compares(v) {
         Some("each object is read whole to verify it")
     } else {
         None

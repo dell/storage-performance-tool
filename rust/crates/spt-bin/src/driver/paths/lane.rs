@@ -9,6 +9,7 @@ use spt_data::PreparedPayload;
 use spt_driver_s3::{
     Named, list,
     multipart::{self, Action, Part},
+    pieces::Pieces,
     range::Reply,
 };
 
@@ -636,6 +637,22 @@ impl Carrier for Lane {
         let slot = &mut self.slots[self.active];
         let result = slot.client.read_range(path, version, reply).await;
         self.carried(result.is_ok(), reply.span().length());
+        if result.is_ok() && self.rdma.is_some() {
+            self.slots[self.active].counts.over_http += 1;
+        }
+        result
+    }
+
+    async fn pieces(
+        &mut self,
+        path: &str,
+        version: &mut String,
+        pieces: Pieces<'_>,
+    ) -> Result<u64, RequestError> {
+        self.pending = Some(Attempt::Carried);
+        let slot = &mut self.slots[self.active];
+        let result = slot.client.request_pieces(path, version, pieces).await;
+        self.carried(result.is_ok(), result.unwrap_or_default());
         if result.is_ok() && self.rdma.is_some() {
             self.slots[self.active].counts.over_http += 1;
         }

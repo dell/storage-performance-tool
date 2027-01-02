@@ -14,6 +14,9 @@ struct Turn(AtomicU64);
 pub(crate) struct Gone {
     rows: Box<[AtomicU64]>,
     all: u64,
+    /// How many have to be left for operations that take the indexes of the
+    /// engine. More than there are if each has to ask for its turn.
+    whole: u64,
     left: AtomicU64,
     /// None is left.
     over: watch::Sender<bool>,
@@ -26,6 +29,7 @@ impl Gone {
         Self {
             rows: (0..rows.div_ceil(64)).map(|_| AtomicU64::new(0)).collect(),
             all: rows,
+            whole: u64::MAX,
             left: AtomicU64::new(rows),
             over: watch::Sender::new(false),
             turn: Turn(AtomicU64::new(0)),
@@ -35,16 +39,30 @@ impl Gone {
     /// For one that takes the indexes of the engine until something is gone.
     pub fn later(rows: u64) -> Self {
         Self {
+            whole: rows,
+            ..Self::counted(rows)
+        }
+    }
+
+    /// For one that has to know whether an object comes again.
+    pub fn counted(rows: u64) -> Self {
+        Self {
             turn: Turn(AtomicU64::new(LATER)),
             ..Self::new(rows)
         }
+    }
+
+    /// Whether the objects of this turn had one before, if all turns are
+    /// [Self::counted].
+    pub fn comes_again(&self, turn: u64) -> bool {
+        turn >= LATER + self.all
     }
 
     fn place(&self, row: u64) -> (&AtomicU64, u64) {
         (&self.rows[(row / 64) as usize], 1 << (row % 64))
     }
 
-    fn has(&self, row: u64) -> bool {
+    pub fn has(&self, row: u64) -> bool {
         let (word, bit) = self.place(row);
         word.load(Relaxed) & bit != 0
     }
@@ -65,7 +83,7 @@ impl Gone {
     /// Whether an operation with this index has to ask for a turn.
     #[inline(always)]
     pub fn replaces(&self, index: u64) -> bool {
-        self.left.load(Relaxed) != self.all && index < LATER
+        self.left.load(Relaxed) != self.whole && index < LATER
     }
 
     /// How many are gone, of how many, if there are any.
@@ -79,11 +97,16 @@ impl Gone {
         self.over.subscribe()
     }
 
+    /// The next turn, also if its row is gone.
+    pub fn draw(&self) -> u64 {
+        self.turn.0.fetch_add(1, Relaxed)
+    }
+
     /// The next turn whose row is not gone.
     pub async fn next(&self, row: impl Fn(u64) -> u64) -> Option<u64> {
         let mut skipped = 0u32;
         while !self.is_over() {
-            let turn = self.turn.0.fetch_add(1, Relaxed);
+            let turn = self.draw();
             if !self.has(row(turn)) {
                 return Some(turn);
             }

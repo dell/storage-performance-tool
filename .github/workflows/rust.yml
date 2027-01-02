@@ -203,6 +203,10 @@ jobs:
             script: |
               sudo prlimit --pid $$ --memlock=unlimited:unlimited
               python3 rust/tests/ranges.py "$binary"
+          - name: Updates and comparing reads
+            script: |
+              sudo prlimit --pid $$ --memlock=unlimited:unlimited
+              python3 rust/tests/data.py "$binary"
           - name: Deletes
             script: |
               sudo prlimit --pid $$ --memlock=unlimited:unlimited
@@ -274,6 +278,9 @@ jobs:
           - name: Same ranges as v5
             java: true
             script: python3 rust/tests/differential/ranges.py "$binary" --jobs 4
+          - name: Same updates as v5
+            java: true
+            script: python3 rust/tests/differential/data.py "$binary" --jobs 4
           - name: Same deletes as v5
             java: true
             script: python3 rust/tests/differential/deletes.py "$binary" --jobs 2

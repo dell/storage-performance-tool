@@ -739,7 +739,7 @@ impl<C> StagedLane<C> {
 /// or never will. Nothing happens if the step has only one load.
 pub(crate) fn settle(plan: &Plan, index: u64, row: u64, succeeded: bool) {
     let Some(stage) = &plan.stage else { return };
-    if !succeeded && stage.is_last() {
+    if stage.is_last() && (!succeeded || plan.items.ends()) {
         plan.items.forget(row);
     }
     stage.settle(index, row, succeeded);

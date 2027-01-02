@@ -327,7 +327,8 @@ def settings_are_checked_before_the_first_file(run, work):
     for args, text in [
         (files("stat", items), "has no STAT operation"),
         (files("list"), "fs"),
-        (files("update", items), "needs storage.object.tagging.enabled=true and an S3 driver"),
+        (files("update", items, "--storage-object-tagging-enabled=true"), "has no versions or tags of objects"),
+        (files("update", "--load-op-limit-count=1"), "needs item.input.file, a list of the files to update"),
         (create("", 1), "needs item.output.path, the directory of new files"),
         (files("read", "--load-op-limit-count=1"), "needs item.input.file, a list of the files to read"),
         (files("delete", "--load-op-limit-count=1"), "item"),

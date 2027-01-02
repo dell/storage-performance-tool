@@ -374,6 +374,73 @@ These points differ from v5:
 - A read that waits for its next request keeps its lane, for up to a second.
 - Headers after the body of a chunked reply are ignored.
 
+## Update objects and verify their data
+
+Steps of scripts, and of `spt engine`, change a part of each object, read only some parts of
+it, and compare what they read with what the object should have:
+
+```javascript
+CreateLoad.config({
+    "load": {"op": {"limit": {"count": 1000}}},
+    "item": {"data": {"size": "1MB"}, "output": {"path": "/my-bucket", "file": "new.csv"}}
+}).run();
+UpdateLoad.config({
+    "item": {"data": {"ranges": {"random": 4}}, "input": {"file": "new.csv"}, "output": {"file": "changed.csv"}}
+}).run();
+ReadLoad.config({
+    "item": {"data": {"verify": true}, "input": {"file": "changed.csv"}}
+}).run();
+```
+
+| Setting | Effect |
+|---|---|
+| `load.op.type=update` | Replace data of each object with a PUT that has a `Range` header. Without ranges, that is the whole object. |
+| `item.data.ranges.random=N` | Work on N cells of each object, which chance chooses. Its cells have 1, 2, 4, … bytes, one after the other, and the last one ends with the object. |
+| `item.data.ranges.fixed` | Work on these ranges, a list of texts: `0-99` for 100 bytes, `5000-` from byte 5000 on, `-100` for the last 100 bytes, `-100-` to append 100 bytes, with UPDATE only. Numbers can have units, such as `4KB`. They win over `random`. |
+| `item.data.verify=true` | A READ has failed if its data is not what the object should have. `errors.log` names the first wrong byte. |
+| `load.op.recycle.content.update=true` | With `load.op.recycle.mode=true`, a CREATE or an UPDATE of whole objects gives an object new content each time that it comes again. |
+| `item.data.input.file` | Take the data of objects from this file. Each worker needs one with the same content at the same place. |
+
+`UpdateRandomRangeLoad`, `ReadRandomRangeLoad`, `ReadVerifyLoad` and `ReadVerifyRandomRangeLoad`
+set the ranges and the comparison themselves, with one cell.
+
+**Use an UPDATE of a part only with services that support `Range` in a PUT. Amazon S3 ignores
+it, and replaces the whole object by the part.** The fs driver works too.
+
+As in v5, a random UPDATE gives its cells the next layer of data. The item list has the layer of
+each object, and which of its cells have the next one already. So a later step has to use the
+list that the last UPDATE has written. Reads with an older one fail. Use the same
+`item.data.input` settings in all these steps.
+
+- The ranges of an operation make one request. A READ needs an answer with exactly those
+  ranges, in any order, with status 206. An operation fails without a request if the object does not
+  have the bytes, if two ranges have a byte in common, or if the object has fewer than N cells.
+- Repeated updates of an object wait for each other, as in v5. So no more of them go on at the
+  same time than there are objects.
+- Mixed steps, metadata integrity mode, tags and `load.op.read.range` do not go with ranges,
+  updates or `item.data.verify`. Neither does an integrity manifest with updates and
+  `item.data.verify`, as it does not say what the objects have.
+- The `s3-aws` driver only updates whole objects. With `s3-rdma`, reads of ranges and all
+  updates use HTTP, and `item.data.verify` is refused.
+- `load.op.recycle.content.update` needs a step with a single load and whole objects, without
+  `item.data.ranges.threshold`.
+- `item.data.verify` has no effect with `item.data.dedupable=false` or the mock, and
+  `messages.log` says so.
+
+These points differ from v5:
+
+- New data always fits the state of the object. In v5, fixed ranges after a random UPDATE write data of the
+  first layer, which a later READ finds wrong.
+- An UPDATE with a fixed range past the end makes the object larger in its list too. One that
+  begins behind the end fails.
+- An object in a list keeps its marked cells only as long as they differ from the rest. In v5,
+  a CREATE or an UPDATE of a whole object can list them for content that does not have them.
+- A checksum is the one of the data in the request. v5 sends that of the whole object with a part.
+- The `s3-aws` and `s3-rdma` drivers of v5 ignore ranges or the comparison without a word.
+- READ with any 2xx status counts as a success in v5, also if the answer is the whole object.
+- READ of several ranges can also compare its data, and counts only the bytes of the ranges.
+  v5 takes the lines between them in the answer for data, so each comparison fails.
+
 ## Run a mixed workload
 
 `mixed` issues GET, STAT, PUT and DELETE requests at the same time. It first
@@ -878,8 +945,8 @@ of the command line. Those in the script have their own. Differences from v5:
 - SPT refuses headers that it sets itself. Values of tags are fixed.
 - Only requests that write an object have its checksum.
 - Tagging needs steps of their own with `storage.driver.type=s3`. It does not go with
-  CREATE, mixed steps, ranged reads or integrity verification. UPDATE has no other use:
-  overwriting a part of an object is not supported.
+  CREATE, mixed steps, ranged reads or integrity verification. Without
+  tagging, UPDATE [changes the data](#update-objects-and-verify-their-data).
 - With versions in a manifest, or in a list of a step with versioning, UPDATE, READ and
   DELETE are about the tags of those versions. v5 takes the version in a list for a part
   of the key, and with a manifest its DELETE removes the version itself.
@@ -1009,7 +1076,8 @@ spt engine --storage-driver-type=fs --load-op-type=read --item-input-file=/tmp/f
 
 - CREATE writes files below `item.output.path`, and directories that are missing. It
   replaces a file that is there. DELETE removes files, but no directories.
-- READ and DELETE need `item.input.file`. A file that is shorter than its list says is read
+- READ, UPDATE and DELETE need `item.input.file`. UPDATE and comparing reads work [as with
+  objects](#update-objects-and-verify-their-data). An UPDATE makes no file that is missing. A file that is shorter than its list says is read
   to its end without an error, and `item.output.file` gets its real size.
 - A relative path is below the working directory of the process. Use absolute paths with
   [workers](#run-a-distributed-step). Each works on the file system that it sees. A directory
@@ -1018,7 +1086,7 @@ spt engine --storage-driver-type=fs --load-op-type=read --item-input-file=/tmp/f
   whose server is away. Ctrl-C ends it, and so does `load.step.limit.time`.
 - Pipelines, weighted and mixed steps work, without STAT. The first load of a pipeline
   names the files, so it needs `fs` as well if a later one has that.
-- SPT refuses lists, tags, versions, ranges, parts, checksums, metadata-only reads and
+- SPT refuses lists, tags, versions, parts, checksums, metadata-only reads and
   `storage.integrity.mode=metadata`, as well as a choice of NICs or endpoints. With workers
   it also refuses `storage.auth.file`. Other settings of `storage.net`, `storage.auth` and
   the like have no effect on files.
@@ -1076,8 +1144,8 @@ own client, like the other S3 drivers.
   drivers, and `parts.upload.csv` has them.
 - `messages.log` also counts stalled, late and unanswered requests, and uploads that may
   still be open at the service.
-- SPT refuses a choice of NICs or endpoints, ranged and metadata-only reads, and UPDATE. A
-  warning names settings without effect, such as headers, query arguments,
+- SPT refuses a choice of NICs or endpoints, ranged and metadata-only reads, and updates of a
+  part of an object. A warning names settings without effect, such as headers, query arguments,
   `storage.auth.file` and the other `storage.crt` settings. Requests always have signatures of
   version 4, whatever `storage.auth.version` is.
 

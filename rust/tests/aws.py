@@ -529,7 +529,7 @@ def what_the_driver_does_not_have_is_said(run, work):
     items = f"--item-input-file={mixed.listing(work, objects, objects, 'items')}"
     new, crt = engine("create", 3), "--storage-crt-"
     for args, text in [
-        (engine("update", 3, items), "the s3-aws storage driver has no UPDATE operation"),
+        (engine("update", 3, items, "--item-data-ranges-random=1"), "item.data.ranges is not supported by the s3-aws storage driver"),
         (engine("read", 3, items, "--load-op-read-range-size=4"), "load.op.read.range needs storage.driver.type=s3"),
         (engine("read", 3, items, options.HEAD), "storage.net.http.read.metadata.only=true needs storage.driver.type=s3"),
         ([*new, "--storage-net-ssl-pqcMode=require"], "cannot require storage.net.ssl.pqcMode=require"),
@@ -552,7 +552,7 @@ def what_the_driver_does_not_have_is_said(run, work):
         assert r.code == 2 and text in r.output and not r.seen, (text, r.code, r.output)
 
 
-# What needs NICs, RDMA, UPDATE, ranged or metadata-only reads, or the headers and arguments of the native client.
+# What needs NICs, RDMA, updates of parts, ranged or metadata-only reads, or the headers and arguments of the native client.
 # Some others count on how soon the native client has its answers.
 OTHERS = {
     buckets: ["every-way-to-work-measures-the-buckets", "the-last-cuts-change-nothing"],

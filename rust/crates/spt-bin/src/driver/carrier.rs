@@ -4,6 +4,7 @@ use super::{deletes::Request, integrity::Checker, mixed::Choice};
 use spt_driver_s3::{
     Client, RequestError, list,
     multipart::{self, Action, Part},
+    pieces::Pieces,
     range,
 };
 use spt_engine::{Connection, Failure};
@@ -35,6 +36,14 @@ pub(crate) trait Carrier: Connection {
         version: &mut String,
         reply: &mut range::Reply,
     ) -> impl Future<Output = Result<(), RequestError>>;
+    /// Likewise, for some parts of an object, or all of it. This ends with the
+    /// number of their bytes.
+    fn pieces(
+        &mut self,
+        path: &str,
+        version: &mut String,
+        pieces: Pieces<'_>,
+    ) -> impl Future<Output = Result<u64, RequestError>>;
     /// Likewise, to delete objects.
     fn remove(&mut self, request: &mut Request) -> impl Future<Output = Result<(), RequestError>>;
     /// Likewise, to store a part of an object. [Self::load] had the same data.
@@ -94,6 +103,16 @@ impl<C: Direct> Carrier for C {
     ) -> Result<(), RequestError> {
         let client = self.client_mut();
         client.read_range(path, version, reply).await
+    }
+
+    async fn pieces(
+        &mut self,
+        path: &str,
+        version: &mut String,
+        pieces: Pieces<'_>,
+    ) -> Result<u64, RequestError> {
+        let client = self.client_mut();
+        client.request_pieces(path, version, pieces).await
     }
 
     async fn remove(&mut self, request: &mut Request) -> Result<(), RequestError> {

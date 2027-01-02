@@ -329,6 +329,28 @@ impl<'a> Row<'a> {
         })
     }
 
+    /// A new object with these settings, no part of which has had an update.
+    pub(crate) fn whole(self) -> Self {
+        Self { mask: "0", ..self }
+    }
+
+    /// A bit for each cell of the object that has another layer, if there can be
+    /// so many. The text is that of the bytes of a Java BitSet.
+    pub(crate) fn mask(&self) -> Option<u64> {
+        let mut mask = 0;
+        let (odd, rest) = self.mask.split_at(self.mask.len() % 2);
+        let pairs = rest.as_bytes().chunks(2);
+        let pairs = pairs.map(|pair| std::str::from_utf8(pair).unwrap_or_default());
+        let bytes = Some(odd).filter(|odd| !odd.is_empty()).into_iter();
+        for (i, text) in bytes.chain(pairs).enumerate() {
+            let byte = u64::from_str_radix(text, 16).ok()?;
+            if byte != 0 {
+                mask |= byte.checked_shl(8 * u32::try_from(i).ok()?)?;
+            }
+        }
+        Some(mask)
+    }
+
     pub(crate) fn write(&self, out: &mut impl Write, path: &str, size: usize) -> io::Result<()> {
         write!(out, "{path},{:x},{size},{:x}/", self.offset, self.layer)?;
         // Java Hex.decodeHex pads odd strings on the left. BitSet.toByteArray

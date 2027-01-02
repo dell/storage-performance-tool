@@ -3,13 +3,14 @@
 //! each operation in flight has its own.
 use super::{
     Plan,
+    cells::Work,
     mixed::{Choice, Settings},
     split,
 };
 use crate::artifacts::Note;
 use serde_json::Value;
 use spt_core::OpType;
-use spt_data::{BucketSet, ItemPlan, Items};
+use spt_data::{BucketSet, ItemPlan, Items, Wanted};
 use spt_driver_fs as fs;
 use spt_engine::{Failure, Sample};
 use std::{
@@ -68,7 +69,7 @@ pub(crate) fn validate(v: &Value, op: OpType) -> Result<(), String> {
     let versions = [&object["versioning"], &storage["net"]["http"]["versioning"]];
     let directory = item["output"]["path"].as_str();
     let source = item["input"]["path"].as_str().unwrap_or_default();
-    let refusal = if matches!(op, OpType::Stat | OpType::Update | OpType::List) {
+    let refusal = if matches!(op, OpType::Stat | OpType::List) {
         format!("has no {} operation", op.as_str())
     } else if op == OpType::Create && directory.is_none_or(str::is_empty) {
         "needs item.output.path, the directory of new files".into()
@@ -98,7 +99,8 @@ pub(crate) fn check(items: &ItemPlan, op: OpType, mix: Option<&Settings>) -> Res
         if mix.has(OpType::Stat) {
             return Err("the fs storage driver has no STAT operation".into());
         }
-    } else if matches!(op, OpType::Read | OpType::Delete) && !items.has_inventory() {
+    } else if matches!(op, OpType::Read | OpType::Update | OpType::Delete) && !items.has_inventory()
+    {
         let op = op.as_str().to_lowercase();
         return Err(format!(
             "the fs storage driver needs item.input.file, a list of the files to {op}"
@@ -160,6 +162,8 @@ struct Job {
     size: u64,
     path: String,
     scratch: Vec<u8>,
+    /// Only for some parts of the file, or to change or compare it.
+    work: Option<Work>,
     began: Instant,
     running: Running,
 }
@@ -187,6 +191,9 @@ impl Job {
             latency_us: 0,
             first_byte_us: None,
         };
+        if let Some(work) = self.work.take() {
+            return self.run_parts(&work, sample);
+        }
         match self.op {
             OpType::Create => {
                 let mut content = Content {
@@ -207,6 +214,36 @@ impl Job {
             }
             _ => fs::delete(path, stop)?,
         }
+        Ok(sample)
+    }
+
+    fn run_parts(&mut self, work: &Work, mut sample: Sample) -> Result<Sample, fs::Error> {
+        let (path, stop) = (&*self.path, &self.running.0.stop);
+        let Work { state, stamp, .. } = work;
+        let parts = work.spans.iter().map(|span| (span.first(), span.length()));
+        let cells = self.plan.cells.as_ref();
+        let layers = cells.and_then(|cells| cells.layers.as_ref());
+        if self.op == OpType::Update {
+            let layers = layers.expect("an update has data");
+            let fill = |first, from, size, out: &mut Vec<u8>| {
+                let wanted = Wanted {
+                    state,
+                    stamp: *stamp,
+                    first,
+                    from,
+                    size,
+                };
+                layers.fill(wanted, out).map_err(io::Error::other)
+            };
+            sample.bytes = fs::update(path, parts, &mut self.scratch, fill, stop)?;
+            return Ok(sample);
+        }
+        let mut differs = |at, bytes: &[u8]| layers?.differs(state, at, bytes);
+        let check = work.verify.then_some(&mut differs as fs::Check<'_>);
+        let contents = fs::read_parts(path, parts, &mut self.scratch, check, self.began, stop)?;
+        sample.bytes = contents.bytes;
+        sample.latency_us = micros(self.began.elapsed());
+        sample.first_byte_us = contents.first.map(micros);
         Ok(sample)
     }
 }
@@ -232,7 +269,7 @@ pub(crate) async fn perform(
             first_byte_us: None,
         });
     }
-    let mut job = Job {
+    let job = Job {
         plan: plan.clone(),
         choice,
         op,
@@ -240,9 +277,43 @@ pub(crate) async fn perform(
         size: size as u64,
         path: std::mem::take(path),
         scratch: std::mem::take(scratch),
+        work: None,
         began: Instant::now(),
         running: Running::new(&files.state),
     };
+    finish(files, job, path, scratch).await
+}
+
+/// Do `work` on the file at `path`.
+pub(crate) async fn work(
+    plan: &Arc<Plan>,
+    files: &Files,
+    work: Work,
+    path: &mut String,
+    scratch: &mut Vec<u8>,
+) -> Result<Sample, Failure> {
+    let job = Job {
+        plan: plan.clone(),
+        choice: None,
+        op: plan.op,
+        row: 0,
+        size: 0,
+        path: std::mem::take(path),
+        scratch: std::mem::take(scratch),
+        work: Some(work),
+        began: Instant::now(),
+        running: Running::new(&files.state),
+    };
+    finish(files, job, path, scratch).await
+}
+
+/// Leave `job` to another thread.
+async fn finish(
+    files: &Files,
+    mut job: Job,
+    path: &mut String,
+    scratch: &mut Vec<u8>,
+) -> Result<Sample, Failure> {
     let done = tokio::task::spawn_blocking(move || {
         let result = job.run();
         (result, job.path, job.scratch)

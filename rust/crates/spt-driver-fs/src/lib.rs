@@ -3,7 +3,7 @@
 use std::{
     fmt,
     fs::{File, OpenOptions},
-    io::{self, Read, Write},
+    io::{self, Read, Seek, SeekFrom, Write},
     path::Path,
     sync::atomic::{AtomicBool, Ordering::Relaxed},
     time::{Duration, Instant},
@@ -101,6 +101,36 @@ fn open(path: &Path) -> io::Result<File> {
     }
 }
 
+/// Replace parts of a file that is there. Each has its first byte and its size.
+/// `fill` appends bytes of the file to a buffer, for the first byte of their
+/// part, that of their own and their number. What is after the end of the file
+/// makes it longer.
+pub fn update(
+    path: &str,
+    parts: impl Iterator<Item = (u64, u64)>,
+    buffer: &mut Vec<u8>,
+    mut fill: impl FnMut(u64, u64, u64, &mut Vec<u8>) -> io::Result<()>,
+    stop: &AtomicBool,
+) -> Result<u64, Error> {
+    let file = go_on(stop).and_then(|()| OpenOptions::new().write(true).open(path));
+    let mut file = file.map_err(to("open", path))?;
+    let mut done = 0;
+    for (first, size) in parts {
+        file.seek(SeekFrom::Start(first))
+            .map_err(to("write", path))?;
+        for from in (0..size).step_by(PIECE) {
+            let size = (size - from).min(PIECE as u64);
+            buffer.clear();
+            let filled = go_on(stop).and_then(|()| fill(first, first + from, size, buffer));
+            let written = filled.and_then(|()| file.write_all(buffer));
+            written.map_err(to("write", path))?;
+            done += size;
+        }
+    }
+    close(file).map_err(to("close", path))?;
+    Ok(done)
+}
+
 #[cfg(unix)]
 fn close(file: File) -> io::Result<()> {
     use std::os::fd::IntoRawFd;
@@ -134,30 +164,67 @@ pub fn read(
     began: Instant,
     stop: &AtomicBool,
 ) -> Result<Contents, Error> {
+    read_parts(path, [(0, size)].into_iter(), buffer, None, began, stop)
+}
+
+/// Finds the first byte of a file that is not what it should be, in some of its
+/// bytes from the first argument on.
+pub type Check<'a> = &'a mut dyn FnMut(u64, &[u8]) -> Option<u64>;
+
+/// Likewise for some parts of a file, each with its first byte and its size.
+/// With `check`, all of them have to be there.
+pub fn read_parts(
+    path: &str,
+    parts: impl Iterator<Item = (u64, u64)>,
+    buffer: &mut Vec<u8>,
+    mut check: Option<Check<'_>>,
+    began: Instant,
+    stop: &AtomicBool,
+) -> Result<Contents, Error> {
     let file = go_on(stop).and_then(|()| File::open(path));
     let mut file = file.map_err(to("open", path))?;
-    let room = size.min(PIECE as u64) as usize;
-    if buffer.len() < room {
-        buffer.resize(room, 0);
-    }
     let mut contents = Contents::default();
-    if size == 0 {
-        // This moves nothing, but it fails for what is no file.
-        let _ = file.read(&mut []).map_err(to("read", path))?;
-    }
-    while contents.bytes < size {
-        go_on(stop).map_err(to("read", path))?;
-        let left = (size - contents.bytes).min(buffer.len() as u64) as usize;
-        match file.read(&mut buffer[..left]) {
-            Ok(0) => break,
-            Ok(n) => {
-                contents.first.get_or_insert_with(|| began.elapsed());
-                contents.bytes += n as u64;
-            }
-            // By a signal, which is not about this file.
-            Err(reason) if reason.kind() == io::ErrorKind::Interrupted => {}
-            Err(reason) => return Err(to("read", path)(reason)),
+    let differs = |at| {
+        let reason = format!("it has other content than it should from byte {at} on");
+        to("verify", path)(io::Error::other(reason))
+    };
+    let mut place = 0;
+    for (first, size) in parts {
+        if first != place {
+            file.seek(SeekFrom::Start(first))
+                .map_err(to("read", path))?;
         }
+        let room = size.min(PIECE as u64) as usize;
+        if buffer.len() < room {
+            buffer.resize(room, 0);
+        }
+        if size == 0 {
+            // This moves nothing, but it fails for what is no file.
+            let _ = file.read(&mut []).map_err(to("read", path))?;
+        }
+        let mut done = 0;
+        while done < size {
+            go_on(stop).map_err(to("read", path))?;
+            let left = (size - done).min(buffer.len() as u64) as usize;
+            match file.read(&mut buffer[..left]) {
+                Ok(0) if check.is_some() => return Err(differs(first + done)),
+                Ok(0) => break,
+                Ok(n) => {
+                    contents.first.get_or_insert_with(|| began.elapsed());
+                    if let Some(check) = &mut check
+                        && let Some(at) = check(first + done, &buffer[..n])
+                    {
+                        return Err(differs(at));
+                    }
+                    done += n as u64;
+                }
+                // By a signal, which is not about this file.
+                Err(reason) if reason.kind() == io::ErrorKind::Interrupted => {}
+                Err(reason) => return Err(to("read", path)(reason)),
+            }
+        }
+        contents.bytes += done;
+        place = first + done;
     }
     Ok(contents)
 }
@@ -221,6 +288,49 @@ mod tests {
             .to_string();
         assert!(text.starts_with(&format!("cannot open {path}: ")), "{text}");
         assert_eq!(create(path, &mut pieces(&[]), &go).unwrap(), 0);
+    }
+
+    #[test]
+    fn parts_of_a_file_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a");
+        let path = path.to_str().unwrap();
+        let (go, mut buffer) = (AtomicBool::new(false), Vec::new());
+        let size = PIECE as u64 + 10;
+        // Each byte says where its part begins.
+        let fill = |first: u64, from: u64, size: u64, out: &mut Vec<u8>| {
+            assert!(from >= first && size <= PIECE as u64);
+            out.resize(size as usize, first as u8);
+            Ok(())
+        };
+        let parts = || [(1, 2), (5, size)].into_iter();
+        let missing = update(path, parts(), &mut buffer, fill, &go).unwrap_err();
+        assert!(missing.to_string().starts_with("cannot open "));
+        std::fs::write(path, "abcdefgh").unwrap();
+        let done = update(path, parts(), &mut buffer, fill, &go).unwrap();
+        assert_eq!(done, size + 2);
+        let now = std::fs::read(path).unwrap();
+        assert_eq!(
+            (now.len() as u64, &now[..6]),
+            (size + 5, b"a\x01\x01de\x05" as &[u8])
+        );
+
+        let began = Instant::now();
+        let mut read = |parts: &[(u64, u64)], check: Option<Check<'_>>| {
+            read_parts(path, parts.iter().copied(), &mut buffer, check, began, &go)
+        };
+        let contents = read(&[(5, size), (1, 2), (size, 99)], None).unwrap();
+        assert_eq!(contents.bytes, size + 2 + 5);
+        let mut check = |at: u64, data: &[u8]| {
+            let wrong = data.iter().position(|b| *b != 5)?;
+            Some(at + wrong as u64)
+        };
+        assert!(read(&[(7, 3), (5, size)], Some(&mut check)).is_ok());
+        for (part, at) in [((3, 4), 3), ((size, 6), size + 5)] {
+            let text = read(&[(7, 3), part], Some(&mut check)).unwrap_err();
+            let end = format!("than it should from byte {at} on");
+            assert!(text.to_string().ends_with(&end), "{text}");
+        }
     }
 
     #[test]

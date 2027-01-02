@@ -5,12 +5,6 @@ use spt_core::{OpType, StepKind, range::Policy};
 /// Refuse what the requests for tags cannot do.
 pub(crate) fn validate(v: &Value, op: OpType, kind: StepKind) -> Result<(), String> {
     let tags = has_tags(v);
-    if op == OpType::Update && spt_core::uses_sdk(v) {
-        return Err("the s3-aws storage driver has no UPDATE operation".into());
-    }
-    if op == OpType::Update && !tags {
-        return Err("load.op.type=update only replaces the tags of objects, which needs storage.object.tagging.enabled=true and an S3 driver".into());
-    }
     if !tags || op == OpType::Noop {
         return Ok(());
     }
@@ -50,6 +44,7 @@ pub(crate) fn is_bodyless(v: &Value, op: OpType) -> bool {
     match op {
         _ if spt_core::uses_tables(v) => v["storage"]["s3tables"]["opMode"] != "tableWrite",
         OpType::Create => false,
+        OpType::Update => has_tags(v),
         OpType::Read => has_tags(v) || (spt_core::uses_s3(v) && spt_core::reads_metadata_only(v)),
         _ => true,
     }

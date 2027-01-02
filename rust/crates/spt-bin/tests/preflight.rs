@@ -251,8 +251,8 @@ fn only_the_last_driver_and_operation_count() {
         let given = ops.map(|op| format!(".config({{load:{{op:{{type:'{op}'}}}}}})"));
         runner.script(&format!("Load.config({mock}){}.run()", given.concat()))
     };
-    script(["update", "create"]).unwrap();
-    let refused = script(["create", "update"]).unwrap_err();
+    script(["get", "create"]).unwrap();
+    let refused = script(["create", "get"]).unwrap_err();
     assert!(refused.contains("load.op.type"), "{refused}");
     // The weights say what a mixed step does, but v5 checks the name as well.
     for (name, known) in [("UPDATE", true), ("stat", true), ("get", false)] {

@@ -12,6 +12,7 @@ use super::{
 use spt_driver_s3::{
     RequestError, list,
     multipart::{self, Action, Part},
+    pieces::Pieces,
     range::Reply,
 };
 use spt_engine::{ByteProgress, Connection, Failure, Sample, Stop, Workload};
@@ -90,6 +91,15 @@ impl<C: Carrier> Carrier for Lane<C> {
         reply: &mut Reply,
     ) -> Result<(), RequestError> {
         self.0.read(path, version, reply).await
+    }
+
+    async fn pieces(
+        &mut self,
+        path: &str,
+        version: &mut String,
+        pieces: Pieces<'_>,
+    ) -> Result<u64, RequestError> {
+        self.0.pieces(path, version, pieces).await
     }
 
     async fn remove(&mut self, request: &mut Request) -> Result<(), RequestError> {

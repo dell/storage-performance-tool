@@ -4,6 +4,7 @@ mod bounds;
 mod bucket_set;
 mod canonical;
 mod items;
+mod layers;
 mod manifest;
 mod manifest_size;
 pub use manifest::MAX_ROW as MAX_ITEM_ROW;
@@ -11,14 +12,17 @@ pub use manifest_size::{MANIFEST_HEADER, manifest_size};
 mod names;
 mod naming;
 mod payload;
+mod state;
 
 pub use bounds::{SizeBounds, size_exponent};
 pub use bucket_set::BucketSet;
 pub use canonical::{Origin, is_manifest, visit_manifest};
 pub use items::{ItemError, ItemPlan, Items, Told, UNLISTED};
+pub use layers::{Layers, Wanted};
 pub use manifest::{item_size, open_existing, visit_inventory};
-pub use payload::PreparedPayload;
+pub use payload::{DataInput, PreparedPayload};
 pub use spt_integrity::publish::open as open_inventory;
+pub use state::{Change, State};
 use thiserror::Error;
 
 /// Default SPT hex seed (`defaults.yaml`: `item.data.input.seed: 7a42d9c483244167`).
@@ -85,6 +89,19 @@ impl SeedRingBuffer {
             compressibility,
             dedupable,
         })
+    }
+
+    /// Of data that somebody else has. Further layers are still generated.
+    pub(crate) fn of(buf: Vec<u8>, compressibility: f64) -> Self {
+        Self {
+            buf,
+            compressibility,
+            dedupable: true,
+        }
+    }
+
+    pub(crate) fn bytes(&self) -> &[u8] {
+        &self.buf
     }
 
     fn validate(layer_size: usize, compressibility: f64) -> Result<(), DataError> {

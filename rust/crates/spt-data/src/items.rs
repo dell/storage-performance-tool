@@ -1,10 +1,10 @@
 use crate::bucket_set::BucketSet;
 use crate::canonical::{Canonical, Origin, is_manifest};
-use crate::manifest::{Manifest, first_segment, has_path, open_existing};
-use crate::names::{Sizes, Versions};
+use crate::manifest::{Manifest, Row, first_segment, has_path, open_existing};
+use crate::names::{Sizes, States, Versions};
 use crate::naming::Naming;
-use crate::payload::{Content, PreparedPayload};
-use crate::{CHUNK_SIZE, DEFAULT_LAYER_SIZE, DEFAULT_SEED, SeedRingBuffer, SizeBounds, fnv1a_64};
+use crate::payload::{Content, DataInput, PreparedPayload};
+use crate::{CHUNK_SIZE, DEFAULT_LAYER_SIZE, SeedRingBuffer, SizeBounds, State, fnv1a_64};
 use serde_json::Value;
 use spt_core::{OpType, buckets::Buckets, versions};
 use spt_integrity::{Completion, Record, publish::open};
@@ -23,29 +23,76 @@ pub struct Items {
     size: usize,
     paths: Vec<String>,
     ring: Option<SeedRingBuffer>,
+    /// This load gets each object only once, and nobody needs it after that.
+    ends: bool,
 }
 
-/// What the loads of a step tell each other about the objects that they share.
-#[derive(Clone, Copy)]
-pub enum Told {
+/// What the loads of a step tell each other about the objects that they share,
+/// or a load to itself about those that it repeats.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Told {
     /// The versions that they get.
-    Versions,
+    pub versions: bool,
     /// The sizes that files really have.
-    Sizes,
+    pub sizes: bool,
+    /// What updates have made of them, with their sizes.
+    pub states: bool,
 }
 
-enum Notes {
-    Versions(Versions),
-    Sizes(Sizes),
+impl Told {
+    pub const NOTHING: Self = Self {
+        versions: false,
+        sizes: false,
+        states: false,
+    };
+    pub const VERSIONS: Self = Self {
+        versions: true,
+        ..Self::NOTHING
+    };
+    pub const SIZES: Self = Self {
+        sizes: true,
+        ..Self::NOTHING
+    };
+    pub const STATES: Self = Self {
+        states: true,
+        ..Self::NOTHING
+    };
+}
+
+struct Notes {
+    versions: Option<Versions>,
+    sizes: Option<Sizes>,
+    states: Option<States>,
 }
 
 impl Notes {
+    fn new(told: Told) -> Self {
+        Self {
+            versions: told.versions.then(Versions::new),
+            sizes: told.sizes.then(Sizes::new),
+            states: told.states.then(States::new),
+        }
+    }
+
     /// For the load at this place.
     fn at(&self, place: usize) -> Self {
-        match self {
-            Self::Versions(versions) => Self::Versions(versions.at(place)),
-            Self::Sizes(sizes) => Self::Sizes(sizes.at(place)),
+        Self {
+            versions: self.versions.as_ref().map(|versions| versions.at(place)),
+            sizes: self.sizes.as_ref().map(|sizes| sizes.at(place)),
+            states: self.states.as_ref().map(|states| states.at(place)),
         }
+    }
+
+    /// What updates have made of the object at `row`, if there were any.
+    fn state(&self, row: u64) -> Option<State> {
+        let mut state = None;
+        self.states.as_ref()?.find(row, false, |s| state = Some(*s));
+        state
+    }
+
+    /// The size of the object at `row`, whose list says `listed`.
+    fn size(&self, row: u64, listed: usize) -> usize {
+        self.state(row).map_or(listed, |state| state.size as usize)
     }
 }
 
@@ -58,7 +105,7 @@ enum Source {
     Listing(String),
     /// Those of another load of the same step, and what the loads tell each
     /// other about them.
-    Shared(Arc<Items>, Option<Notes>),
+    Shared(Arc<Items>, Notes),
 }
 
 /// Keep bad settings distinct from a failing or malformed inventory.
@@ -108,19 +155,12 @@ enum Input {
     Handed,
 }
 
-struct Payload {
-    seed: u64,
-    size: usize,
-    compressibility: f64,
-    dedupable: bool,
-}
-
 /// Static settings for one phase. Its input may be produced by an earlier phase.
 pub struct ItemPlan {
     source: Input,
     size: usize,
     paths: Vec<String>,
-    ring: Option<Payload>,
+    ring: Option<DataInput>,
     versions: bool,
 }
 
@@ -332,8 +372,8 @@ impl ItemPlan {
             return Err("only item.type=data is supported".into());
         }
         let create = op == "CREATE";
-        let data = &item["data"];
-        let size = fixed_size(&data["size"], 1024 * 1024).ok_or("invalid fixed item.data.size")?;
+        let size = &item["data"]["size"];
+        let size = fixed_size(size, 1024 * 1024).ok_or("invalid fixed item.data.size")?;
         let input = &item["input"];
         let file = setting(&input["file"], "")?;
         let path = setting(&input["path"], "")?;
@@ -363,7 +403,7 @@ impl ItemPlan {
             }
         };
         let ring = if create {
-            Some(payload_settings(data)?)
+            Some(DataInput::parse(config)?)
         } else {
             None
         };
@@ -384,7 +424,7 @@ impl ItemPlan {
         match (&self.source, row) {
             (Input::Generated(names), None) => join(buf, &self.paths[0], names.prefix()),
             (Input::File(_) | Input::Existing(_), Some((index, bytes))) => {
-                let row = crate::manifest::Row::parse(bytes, index)?;
+                let row = Row::parse(bytes, index)?;
                 file_path(buf, &self.paths, self.ring.is_some(), row.name);
             }
             _ => return Err("unexpected item source for preflight".into()),
@@ -466,16 +506,13 @@ impl ItemPlan {
             Source::File(file) if self.versions => Source::Versioned(file),
             source => source,
         };
-        let ring = self
-            .ring
-            .map(|p| SeedRingBuffer::new(p.seed, p.size, p.compressibility, p.dedupable))
-            .transpose()
-            .map_err(|e| e.to_string())?;
+        let ring = self.ring.as_ref().map(DataInput::ring).transpose()?;
         Ok(Items {
             source,
             size: self.size,
             paths: self.paths,
             ring,
+            ends: false,
         })
     }
 }
@@ -502,35 +539,48 @@ fn without_input(config: &Value) -> Value {
 
 impl Items {
     /// These items and another view of them, which has the same indices, for
-    /// each of `n` further loads. With `versions` they can get other ones.
-    pub fn share(self, n: usize, told: Option<Told>) -> Vec<Self> {
+    /// each of `n` further loads.
+    pub fn share(self, n: usize, told: Told) -> Vec<Self> {
         let items = Arc::new(self);
-        let notes = told.map(|told| match told {
-            Told::Versions => Notes::Versions(Versions::new()),
-            Told::Sizes => Notes::Sizes(Sizes::new()),
-        });
+        let notes = Notes::new(told);
         let view = |place| Self {
             size: items.size,
             paths: Vec::new(),
             ring: None,
-            source: Source::Shared(items.clone(), notes.as_ref().map(|notes| notes.at(place))),
+            source: Source::Shared(items.clone(), notes.at(place)),
+            ends: false,
         };
         (0..=n).map(view).collect()
     }
 
+    fn notes(&self) -> Option<&Notes> {
+        match &self.source {
+            Source::Shared(_, notes) => Some(notes),
+            _ => None,
+        }
+    }
+
     /// This load gets each object only once, and nobody needs it after that.
     pub fn end(&mut self) {
-        match &mut self.source {
-            Source::Shared(_, Some(Notes::Versions(versions))) => versions.end(),
-            Source::Shared(_, Some(Notes::Sizes(sizes))) => sizes.end(),
-            _ => {}
+        self.ends = true;
+        if let Source::Shared(_, notes) = &mut self.source {
+            notes
+                .versions
+                .iter_mut()
+                .for_each(|versions| versions.end());
+            notes.sizes.iter_mut().for_each(|sizes| sizes.end());
         }
+    }
+
+    /// Whether [Self::end] has said so.
+    pub fn ends(&self) -> bool {
+        self.ends
     }
 
     /// The operation with this `index` has given this version to the object at
     /// `row`. It is empty for a new object that did not get any.
     pub fn set_version(&self, index: u64, row: u64, version: &str) {
-        if let Source::Shared(_, Some(Notes::Versions(versions))) = &self.source {
+        if let Some(versions) = self.notes().and_then(|notes| notes.versions.as_ref()) {
             versions.set(index, row, version);
         }
     }
@@ -538,8 +588,98 @@ impl Items {
     /// The operation with this `index` has found out the size of the file at
     /// `row`, whatever its list says.
     pub fn set_size(&self, index: u64, row: u64, size: usize) {
-        if let Source::Shared(_, Some(Notes::Sizes(sizes))) = &self.source {
+        let Some(notes) = self.notes() else { return };
+        if let Some(sizes) = &notes.sizes {
             sizes.set(index, row, size);
+        }
+        if let Some(states) = &notes.states
+            && let Ok((listed, _)) = self.state(row, "", false)
+            && listed.size != size as u64
+        {
+            states.change(row, listed, |state| state.resized(size as u64));
+        }
+    }
+
+    /// What the object at `row` has. With `stamped`, also what its stamps begin
+    /// with, for which this needs its `path`.
+    pub fn state(
+        &self,
+        row: u64,
+        path: &str,
+        stamped: bool,
+    ) -> Result<(State, Option<u64>), String> {
+        let create = self.ring.is_some();
+        match &self.source {
+            Source::Generated(names) => {
+                let id = names.id(row);
+                let stamp = stamped.then(|| names.object_id(id, path)).transpose()?;
+                Ok((State::new(id, self.size as u64, 0), stamp))
+            }
+            Source::File(file) | Source::Versioned(file) => file.with_row(row, |listed| {
+                let stamp = stamped.then(|| fnv1a_64(listed.name.as_bytes()));
+                let state = if create {
+                    State::new(listed.offset, listed.size as u64, listed.layer)
+                } else {
+                    State::listed(&listed).ok_or_else(|| {
+                        format!(
+                            "items file line {} names a part that its object does not have",
+                            row + 1
+                        )
+                    })?
+                };
+                Ok((state, stamp))
+            })?,
+            // It does not say what the objects have.
+            Source::Canonical(manifest) => {
+                let record = manifest.record(row)?;
+                let stamp = stamped.then(|| fnv1a_64(record.key.as_bytes()));
+                Ok((State::new(0, record.size, 0), stamp))
+            }
+            Source::Listing(_) => Err("a listing does not say what objects have".into()),
+            Source::Shared(items, notes) => {
+                let (listed, stamp) = items.state(row, path, stamped)?;
+                let state = notes.state(row).unwrap_or_else(|| {
+                    let mut state = listed;
+                    if let Some(sizes) = &notes.sizes {
+                        sizes.find(row, false, |size| state = listed.resized(*size as u64));
+                    }
+                    state
+                });
+                Ok((state, stamp))
+            }
+        }
+    }
+
+    /// An operation has changed the object at `row`, whose list and the
+    /// operations before it have said what it was. Returns what it is now.
+    pub fn change(&self, row: u64, before: State, change: impl FnOnce(State) -> State) -> State {
+        match self.notes().and_then(|notes| notes.states.as_ref()) {
+            Some(states) => states.change(row, before, change),
+            None => change(before),
+        }
+    }
+
+    /// The object at `row` gets other content, which begins so many bytes later
+    /// in the data. Only for a load that can [Self::share] states with itself.
+    pub fn renew(&self, row: u64, by: u64) {
+        let states = self.notes().and_then(|notes| notes.states.as_ref());
+        if let Some(states) = states
+            && let Ok((listed, _)) = self.state(row, "", false)
+        {
+            states.change(row, listed, |mut state| {
+                // As in v5. An item list has no others.
+                state.offset = state.offset.wrapping_add(by) & i64::MAX as u64;
+                state
+            });
+        }
+    }
+
+    /// Whether a manifest lists the objects, which does not say what they have.
+    pub fn is_manifest(&self) -> bool {
+        match &self.source {
+            Source::Canonical(_) => true,
+            Source::Shared(items, _) => items.is_manifest(),
+            _ => false,
         }
     }
 
@@ -547,7 +687,7 @@ impl Items {
     /// somebody knows better.
     pub fn found_size(&self, row: u64, listed: usize) -> usize {
         let mut size = listed;
-        if let Source::Shared(_, Some(Notes::Sizes(sizes))) = &self.source {
+        if let Some(sizes) = self.notes().and_then(|notes| notes.sizes.as_ref()) {
             sizes.find(row, false, |found| size = *found);
         }
         size
@@ -555,11 +695,10 @@ impl Items {
 
     /// No later load gets the object at `row`.
     pub fn forget(&self, row: u64) {
-        match &self.source {
-            Source::Shared(_, Some(Notes::Versions(versions))) => versions.forget(row),
-            Source::Shared(_, Some(Notes::Sizes(sizes))) => sizes.forget(row),
-            _ => {}
-        }
+        let Some(notes) = self.notes() else { return };
+        notes.versions.iter().for_each(|known| known.forget(row));
+        notes.sizes.iter().for_each(|known| known.forget(row));
+        notes.states.iter().for_each(|known| known.forget(row));
     }
 
     /// Like [Self::versioned_path], and nobody asks for this object again.
@@ -570,7 +709,7 @@ impl Items {
         version: &mut String,
     ) -> Result<usize, String> {
         let size = self.versioned_path(index, path, version)?;
-        if let Source::Shared(_, Some(Notes::Versions(versions))) = &self.source {
+        if let Some(versions) = self.notes().and_then(|notes| notes.versions.as_ref()) {
             versions.find(index, true, |known| version.clone_from(known));
         }
         Ok(size)
@@ -758,7 +897,10 @@ impl Items {
                 file_path(buf, &self.paths, self.ring.is_some(), name);
                 row.size
             }),
-            Source::Shared(items, _) => items.path(index, buf),
+            Source::Shared(items, notes) => {
+                let listed = items.path(index, buf)?;
+                Ok(notes.size(index, listed))
+            }
         }
     }
 
@@ -798,7 +940,10 @@ impl Items {
                 usize::try_from(record.size).map_err(|_| "unsupported object size".into())
             }
             Source::Listing(_) => Err("files cannot be listed".into()),
-            Source::Shared(items, _) => items.local_path(index, buf),
+            Source::Shared(items, notes) => {
+                let listed = items.local_path(index, buf)?;
+                Ok(notes.size(index, listed))
+            }
         }
     }
 
@@ -829,11 +974,11 @@ impl Items {
                 usize::try_from(record.size).map_err(|_| "unsupported object size".into())
             }
             Source::Shared(items, notes) => {
-                let size = items.versioned_path(index, path, version)?;
-                if let Some(Notes::Versions(versions)) = notes {
+                let listed = items.versioned_path(index, path, version)?;
+                if let Some(versions) = &notes.versions {
                     versions.find(index, false, |known| version.clone_from(known));
                 }
-                Ok(size)
+                Ok(notes.size(index, listed))
             }
             _ => self.path(index, path),
         }
@@ -955,7 +1100,13 @@ impl Items {
     fn content(&self, index: u64, path: &str) -> Result<(&SeedRingBuffer, Content), String> {
         let Some(ring) = &self.ring else {
             return match &self.source {
-                Source::Shared(items, _) => items.content(index, path),
+                Source::Shared(items, notes) => {
+                    let (ring, mut content) = items.content(index, path)?;
+                    if let Some(state) = notes.state(index) {
+                        content.offset = state.offset;
+                    }
+                    Ok((ring, content))
+                }
                 _ => Err("payload requires CREATE".into()),
             };
         };
@@ -1001,44 +1152,73 @@ impl Items {
         path: &str,
         size: usize,
     ) -> io::Result<()> {
-        if let Source::Shared(items, _) = &self.source {
-            return items.write_row(writer, index, path, size);
+        if let Source::Shared(items, notes) = &self.source {
+            return match notes.state(index) {
+                Some(state) => items.write_state(writer, index, path, &state),
+                None => items.write_row(writer, index, path, size),
+            };
         }
+        self.write(writer, index, path, |writer, path, row| match row {
+            Some(row) => row.write(writer, path, size),
+            None => {
+                let offset = match &self.source {
+                    Source::Generated(names) => names.id(index),
+                    // Such a row has no place for a version.
+                    _ => 0,
+                };
+                writeln!(writer, "{path},{offset:x},{size},0/0")
+            }
+        })
+    }
+
+    /// The same for an object that has this `state` now.
+    pub fn write_state(
+        &self,
+        writer: &mut impl Write,
+        index: u64,
+        path: &str,
+        state: &State,
+    ) -> io::Result<()> {
+        if let Source::Shared(items, _) = &self.source {
+            return items.write_state(writer, index, path, state);
+        }
+        self.write(writer, index, path, |writer, path, _| {
+            writeln!(writer, "{path},{state}")
+        })
+    }
+
+    /// Have somebody `write` the row of the object at `index` under the name that
+    /// it has in a list. They also get its row in the list of this step.
+    fn write<W: Write>(
+        &self,
+        writer: &mut W,
+        index: u64,
+        path: &str,
+        write: impl FnOnce(&mut W, &str, Option<Row<'_>>) -> io::Result<()>,
+    ) -> io::Result<()> {
         if path.is_empty() || path.contains(UNLISTED) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "unrepresentable items.csv name",
             ));
         }
+        let plain = path.strip_prefix('/').unwrap_or(path);
         // A relative CREATE destination stays relative in DataItemImpl.toString().
-        let path = if self.ring.is_some()
-            && !self.paths[0].is_empty()
-            && !self.paths[0].starts_with('/')
-        {
-            path.strip_prefix('/').unwrap_or(path)
-        } else {
-            path
-        };
+        let create = self.ring.is_some();
+        let relative = create && !self.paths[0].is_empty() && !self.paths[0].starts_with('/');
+        let path = if relative { plain } else { path };
         match &self.source {
-            Source::Generated(names) => writeln!(writer, "{path},{:x},{size},0/0", names.id(index)),
             Source::File(file) | Source::Versioned(file) => file
                 .with_row(index, |row| {
                     // OperationImpl splits a relative source at the last slash.
                     // Its result joins it back in the same form as the input,
                     // which has no first slash.
-                    let path = if self.ring.is_none()
-                        && !row.name.starts_with('/')
-                        && row.name.contains('/')
-                    {
-                        path.strip_prefix('/').unwrap_or(path)
-                    } else {
-                        path
-                    };
-                    row.write(writer, path, size)
+                    let relative = !create && !row.name.starts_with('/') && row.name.contains('/');
+                    let path = if relative { plain } else { path };
+                    write(writer, path, Some(if create { row.whole() } else { row }))
                 })
                 .map_err(io::Error::other)?,
-            // Such a row has no place for a version.
-            Source::Canonical(_) => writeln!(writer, "{path},0,{size},0/0"),
+            Source::Generated(_) | Source::Canonical(_) => write(writer, path, None),
             Source::Listing(_) | Source::Shared(..) => {
                 Err(io::Error::other("items need the canonical format"))
             }
@@ -1138,43 +1318,6 @@ pub(crate) fn join(buf: &mut String, base: &str, name: &str) {
     }
 }
 
-fn payload_settings(data: &Value) -> Result<Payload, String> {
-    let input = &data["input"];
-    let layer = &input["layer"];
-    let size = fixed_size(&layer["size"], DEFAULT_LAYER_SIZE)
-        .ok_or("invalid item.data.input.layer.size")?;
-    if integer(&layer["cache"], 16)? < 1 {
-        return Err("item.data.input.layer.cache must be positive".into());
-    }
-    let seed = match &input["seed"] {
-        Value::Null => DEFAULT_SEED,
-        Value::String(s) => {
-            i64::from_str_radix(s, 16).map_err(|_| "invalid item.data.input.seed")? as u64
-        }
-        _ => return Err("item.data.input.seed must be a hexadecimal string".into()),
-    };
-    let compressibility = match &input["compressibility"] {
-        Value::Null => 0.,
-        v => v
-            .as_f64()
-            .ok_or("invalid item.data.input.compressibility")?,
-    };
-    let dedupable = match &data["dedupable"] {
-        Value::Null => true,
-        v => v.as_bool().ok_or("invalid item.data.dedupable")?,
-    };
-    if !setting(&input["file"], "")?.is_empty() {
-        return Err("external item.data.input.file payloads are unsupported".into());
-    }
-    SeedRingBuffer::validate(size, compressibility).map_err(|e| e.to_string())?;
-    Ok(Payload {
-        seed,
-        size,
-        compressibility,
-        dedupable,
-    })
-}
-
 pub(crate) fn setting<'a>(v: &'a Value, default: &'a str) -> Result<&'a str, String> {
     if v.is_null() {
         Ok(default)
@@ -1192,7 +1335,7 @@ pub(crate) fn integer(v: &Value, default: i64) -> Result<i64, String> {
 }
 
 // BinarySizeFormat accepts IEC labels and the original 1024-based aliases.
-fn fixed_size(v: &Value, default: usize) -> Option<usize> {
+pub(crate) fn fixed_size(v: &Value, default: usize) -> Option<usize> {
     match v {
         Value::Null => Some(default),
         Value::String(s) => usize::try_from(spt_core::size::parse_engine(s)?).ok(),

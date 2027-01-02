@@ -10,6 +10,7 @@ import subprocess
 import time
 from pathlib import Path
 
+import data
 import integrity
 import listing
 import multipart
@@ -21,8 +22,6 @@ VERIFICATION = [f"engine/core/spt-base/doc/usage/input/scenarios/s3_integrity_{n
                 for name in ("write_verify", "seed", "read_verify")]
 ROBOT = "engine/extensions/storage-drivers/{}/src/test/robot/api/storage/data/"
 # Not there yet.
-RANGES = "native range operation unavailable"
-FIXED = "unsupported native setting /item/data/ranges/fixed"
 PATHS = "item.input.path listing and storage-side copy are unsupported"
 FINISH = "native runs require load.op.wait.finish"
 UNLIMITED = "invalid concurrency"
@@ -31,10 +30,10 @@ CASES = {}
 
 
 def example(path, steps=(), refused=None, shorter=(), args=(), endless=False, more=None,
-            files=(), **settings):
+            files=(), damaged=0, **settings):
     """An example with this `path` has `steps` with these numbers of successful operations (None: any), and ends by
     itself unless it is `refused` for a reason, or stopped after `endless` seconds. It has `files` where it starts, and
-    `more` checks the run."""
+    `more` checks the run. Its last step finds so many `damaged` objects."""
     name = re.sub("[/_]+", "-", path.removeprefix(SCENARIOS).removeprefix("engine/").removesuffix(".js"))
 
     def check(run, work):
@@ -55,7 +54,7 @@ def example(path, steps=(), refused=None, shorter=(), args=(), endless=False, mo
             (home / place).write_text(text)
             (home / place).chmod(0o755)
         r = run(command, directory=home, **settings)
-        assert r.code == (1 if refused or endless else 0), (r.code, r.output)
+        assert r.code == (1 if refused or endless or damaged else 0), (r.code, r.output)
         for text in [refused or "", "run cancelled" if endless else ""]:
             assert text in r.output, r.output
         done = [r.custody(step) for step in range(len(r.steps))]
@@ -66,7 +65,7 @@ def example(path, steps=(), refused=None, shorter=(), args=(), endless=False, mo
         else:
             assert len(found) == len(steps), (found, r.output)
             assert all(got > 0 if wanted is None else got == wanted for got, wanted in zip(found, steps)), found
-        assert all(step["failed"] == 0 for step in done), done
+        assert sum(step["failed"] for step in done) == damaged == (done[-1]["failed"] if done else 0), done
         if more:
             more(r)
     CASES[name] = check
@@ -95,6 +94,11 @@ ZONES = {"ZONE1_ADDRS": "127.0.0.1", "ZONE2_ADDRS": "localhost"}
 COPY = {"ITEM_SRC_PATH": "/fixture/src", "ITEM_DST_PATH": "/fixture/dst"}
 
 
+# These change parts of objects.
+PARTS = {"by": data.Run}
+TEN = {"args": ["--item-data-size=10KB"], "shorter": [("sleep 5", "sleep 0.1")], **PARTS}
+
+
 def shown(*texts):
     def check(r):
         assert all(text in r.output for text in texts), r.output
@@ -111,34 +115,32 @@ scenario("default", endless=1)
 scenario("backward_compatibility", [100])
 scenario("infinite_loop", endless=3)
 scenario("endurance/infinite_loop_test", endless=3, shorter=[("5s", "1s")])
-scenario("endurance/pipeline_test", refused=RANGES)
-scenario("endurance/parallel_pipeline_and_infinite_loop_test", refused=RANGES)
-scenario("rampup", [20, 20], refused=RANGES, shorter=[("limitCount = 1000000", "limitCount = 20")])
+scenario("endurance/pipeline_test", [None], endless=2, more=handed_on, **PARTS)
+scenario("endurance/parallel_pipeline_and_infinite_loop_test", endless=3, shorter=[("5s", "1s")], **PARTS)
+scenario("rampup", [20] * 20, shorter=[("limitCount = 1000000", "limitCount = 20"), ("< 1024", "< 100"), ('"1MB", "100MB", "10GB"', '"100KB"')],
+         **PARTS)
 scenario("concurrent_path_listing", refused=PATHS,
          env={"CONCURRENCY_LEVEL": "3", "ITEM_INPUT_PATH": "/fixture", "LOAD_STEP_ID": "list"})
 # Its patterns are not those of v5 either, so that they are only names there.
 scenario("parameterized/s3-multiuser", [200], shorter=[("10000", "200")],
          files={"credentials.csv": "bucket-%d(314159265){00}[0-99],user,key\n"})
-scenario("system/circular_append_test", [5], refused=FIXED,
-         env={**ITEMS, "ITEM_DATA_SIZE": "1KB", "BASE_ITEMS_COUNT": "5", "APPEND_COUNT": "3"})
+scenario("system/circular_append_test", [5, 15],
+         env={**ITEMS, "ITEM_DATA_SIZE": "1KB", "BASE_ITEMS_COUNT": "5", "APPEND_COUNT": "3"}, **PARTS)
 scenario("system/circular_read_limit_by_time_test", [1, None], shorter=[("1m", "2s")], env={"FILE_NAME": "one.csv"})
 scenario("system/copy_using_input_path_test", [200], refused=PATHS, shorter=[("100000", "200")], env=COPY)
 scenario("system/multipart_create_test", [None], args=["--item-data-size=10KB"],
          env={"PART_SIZE": "4KB", "SIZE_LIMIT": "100KB", "ITEM_OUTPUT_FILE": "parts.csv"})
 scenario("system/multipart_upload_with_checksums", [10, 10], shorter=[("1GB", "10KB"), ("64MB", "4KB")])
-scenario("system/multiple_fixed_update_and_single_fixed_read_test", [20], refused=FIXED, env=STEPS,
-         shorter=[("sleep 5", "sleep 0.1")])
-scenario("system/multiple_random_update_and_multiple_fixed_read_test", [20], refused=RANGES, env=STEPS,
-         shorter=[("sleep 5", "sleep 0.1")])
+scenario("system/multiple_fixed_update_and_single_fixed_read_test", [20] * 3, env=STEPS, **TEN)
+scenario("system/multiple_random_update_and_multiple_fixed_read_test", [20] * 3, env=STEPS, **TEN)
 scenario("system/pipeline_with_delay_test", [None], endless=4, shorter=[("20s", "1s")], env=ZONES, more=handed_on)
-scenario("system/read_custom_content_verification_fail_test", [100], refused=RANGES, shorter=[("10000", "100")])
+# The list of the objects does not have their updates.
+scenario("system/read_custom_content_verification_fail_test", [100, 100, 0], damaged=100, shorter=[("10000", "100")], **PARTS)
 scenario("system/read_using_variable_path_test", refused="unsupported dynamic configuration expression in item-output-path",
          env={**ITEMS, "ITEM_DATA_SIZE": "1KB", "ITEM_OUTPUT_PATH": "/fixture/", "STEP_LIMIT_COUNT": "20"})
-scenario("system/read_verification_after_circular_update_test", [1000], refused=RANGES, env=STEPS)
-scenario("system/single_fixed_update_and_single_random_read_test", [1000], refused=FIXED, env=STEPS,
-         shorter=[("sleep 5", "sleep 0.1")])
-scenario("system/single_random_update_and_multiple_random_read_test", [20], refused=RANGES, env=STEPS,
-         shorter=[("sleep 5", "sleep 0.1")])
+scenario("system/read_verification_after_circular_update_test", [1000, 1000, 10000], env=STEPS, shorter=[("sleep 5", "sleep 0.1")], **PARTS)
+scenario("system/single_fixed_update_and_single_random_read_test", [1000] * 3, env=STEPS, **TEN)
+scenario("system/single_random_update_and_multiple_random_read_test", [20] * 3, env=STEPS, **TEN)
 # The server has no TLS.
 scenario("system/tls_read_using_input_file_test", [200, 200], args=["--storage-driver-type=dummy-mock"],
          shorter=[("100000", "200")], env=ITEMS)
@@ -147,8 +149,8 @@ scenario("system/weighted_load_test", [200, None], shorter=[("10000", "200"), ('
          env={"ITEM_OUTPUT_PATH": "/fixture/new"})
 scenario("types/additional/copy_load_using_env_vars", refused=PATHS,
          env={"ITEM_INPUT_FILE": "", "ITEM_INPUT_PATH": "/fixture/src", "ITEM_OUTPUT_PATH": "/fixture/dst"})
-scenario("types/additional/load_type", [None], refused=RANGES,
-         env={**ITEMS, "FIRST_STEP_DURATION_LIMIT": "1s", "UPDATE_RANDOM_RANGES_COUNT": "2"})
+scenario("types/additional/load_type", [None] * 5,
+         env={**ITEMS, "FIRST_STEP_DURATION_LIMIT": "1s", "UPDATE_RANDOM_RANGES_COUNT": "2"}, **PARTS)
 # It has a setting that v5 does not know either.
 scenario("types/additional/update_and_read_variants", refused="unknown configuration option", env={**ITEMS, "FIRST_STEP_COUNT_LIMIT": "20"})
 scenario("types/parallel_shell_commands", more=shown("Hello world!"))
@@ -201,5 +203,9 @@ def qualified(run, work):
 
 CASES["integrity"] = qualified
 
+def launch(*args, by=multipart.Run, **settings):
+    return by(*args, **settings)
+
+
 if __name__ == "__main__":
-    integrity.main(CASES, prepare, multipart.Run)
+    integrity.main(CASES, prepare, launch)

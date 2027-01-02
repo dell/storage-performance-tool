@@ -131,7 +131,11 @@ impl Named {
 
     /// Likewise for what came of a request. That another version is missing or
     /// protected says nothing about this one.
-    fn judge(&self, version: &str, result: Result<u64, RequestError>) -> Result<u64, RequestError> {
+    pub(super) fn judge(
+        &self,
+        version: &str,
+        result: Result<u64, RequestError>,
+    ) -> Result<u64, RequestError> {
         if let Ok(_) | Err(RequestError::Http(_)) = result {
             self.check(version)?;
         }

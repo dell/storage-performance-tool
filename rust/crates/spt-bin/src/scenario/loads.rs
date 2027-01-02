@@ -2,6 +2,7 @@
 use super::*;
 use crate::driver::{
     carrier::Carrier,
+    cells::Parted,
     paths::Bound,
     ranges::Ranged,
     stages::{Stage, Staged, Weights},
@@ -117,6 +118,11 @@ impl Load {
         }
         if plan.ranges.is_some() {
             let work = Arc::new(Ranged(work, plan.clone()));
+            let work = Arc::new(Staged(work, plan));
+            return by_bucket::run(&self.step, work, limits, control);
+        }
+        if plan.cells.is_some() {
+            let work = Arc::new(Parted(work, plan.clone()));
             let work = Arc::new(Staged(work, plan));
             return by_bucket::run(&self.step, work, limits, control);
         }
@@ -342,7 +348,7 @@ impl PreparedStep {
                 artifacts::note(dir, &load.id, &client.introduction())
                     .map_err(|_| "cannot write the notes of the step")?;
             }
-            split::note(dir, &load.id, &load.redacted, load.plan.op, kind)?;
+            driver::note(dir, &load.id, &load.redacted, load.plan.op, kind)?;
         }
         let settings: Vec<_> = (loads.iter())
             .map(|load| {

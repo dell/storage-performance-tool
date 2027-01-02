@@ -77,7 +77,8 @@ pub(super) struct Unmade(pub &'static str);
 /// Ordinary requests specialize to a byte count with no extra headers.
 pub(super) trait Payload {
     const EXTRA: bool = false;
-    /// Whether the request is for a whole object or bucket.
+    /// Whether the request is for an object or bucket as such, and so has the
+    /// arguments of the step.
     const WHOLE: bool = true;
     fn length(&self) -> usize;
     /// What the service stores, also if it moves outside of the request.
@@ -158,6 +159,36 @@ impl Payload for Part<'_> {
     // As in v5 and the AWS SDKs.
     fn unsigned(&self, out: &mut String) {
         write!(out, "Range: bytes={}-{}\r\n", self.first, self.last).unwrap();
+    }
+
+    fn query(&self) -> Option<Query<'_>> {
+        self.query
+    }
+}
+
+/// A request for some parts of an object, or to replace them by `body`.
+#[derive(Clone, Copy)]
+pub(super) struct Pieces<'a> {
+    pub body: &'a [u8],
+    pub range: Option<&'a str>,
+    pub query: Option<Query<'a>>,
+}
+
+impl Payload for Pieces<'_> {
+    const EXTRA: bool = true;
+
+    fn length(&self) -> usize {
+        self.body.len()
+    }
+
+    fn content(&self) -> &[u8] {
+        self.body
+    }
+
+    fn unsigned(&self, out: &mut String) {
+        if let Some(range) = self.range {
+            write!(out, "Range: bytes={range}\r\n").unwrap();
+        }
     }
 
     fn query(&self) -> Option<Query<'_>> {

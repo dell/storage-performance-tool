@@ -1,6 +1,6 @@
 use serde_json::{Value, json};
 use spt_core::OpType;
-use spt_data::{DEFAULT_SEED, ItemPlan, Items, Told, fnv1a_64, xor_shift};
+use spt_data::{DEFAULT_SEED, ItemError, ItemPlan, Items, Told, fnv1a_64, xor_shift};
 use std::fs::{self, File};
 use std::io::{BufWriter, Write};
 use std::path::PathBuf;
@@ -9,6 +9,10 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 struct Input(PathBuf);
 
 impl Input {
+    fn path(&self) -> &str {
+        self.0.to_str().unwrap()
+    }
+
     fn new(data: &[u8]) -> Self {
         static NEXT: AtomicUsize = AtomicUsize::new(0);
         let path = std::env::temp_dir().join(format!(
@@ -120,7 +124,7 @@ fn items_know_their_buckets() {
     let config = list(&["/c/1", "a/2/3", "4", "/c/5", "/6"]);
     let items = Items::from_config(&config, "READ").unwrap();
     assert_eq!(items.buckets().names(), ["c", "a", "given"]);
-    let copies = items.share(1, None);
+    let copies = items.share(1, Told::NOTHING);
     assert_eq!(copies[1].buckets().names(), ["c", "a", "given"]);
     // The names of an item list go into the output path, whatever they are.
     let mut config = list(&["/c/1", "a/2"]);
@@ -155,7 +159,7 @@ fn pair(path: &str, version: &str) -> (String, String) {
 fn loads_share_the_versions_that_objects_get() {
     let config = json!({"item":{"output":{"path":"/b"},"naming":{"type":"serial"}}});
     let items = Items::from_config(&config, "CREATE").unwrap();
-    let mut views = items.share(2, Some(Told::Versions));
+    let mut views = items.share(2, Told::VERSIONS);
     views[2].end();
     let [creator, reader, last] = views.as_slice() else {
         unreachable!()
@@ -194,7 +198,7 @@ fn loads_share_the_versions_that_objects_get() {
 
     // Without versions nobody keeps any.
     let items = Items::from_config(&config, "CREATE").unwrap();
-    let views = items.share(1, None);
+    let views = items.share(1, Told::NOTHING);
     views[0].set_version(0, 1, "one");
     assert_eq!(version(&views[1], 1), pair("/b/2", ""));
 }
@@ -203,7 +207,7 @@ fn loads_share_the_versions_that_objects_get() {
 fn loads_share_the_sizes_that_files_have() {
     let config = json!({"item":{"output":{"path":"/b"},"naming":{"type":"serial"}}});
     let items = || Items::from_config(&config, "CREATE").unwrap();
-    let mut views = items().share(3, Some(Told::Sizes));
+    let mut views = items().share(3, Told::SIZES);
     views[3].end();
     let [creator, reader, again, last] = views.as_slice() else {
         unreachable!()
@@ -226,7 +230,7 @@ fn loads_share_the_sizes_that_files_have() {
     assert_eq!((reader.found_size(1, 10), last.found_size(2, 10)), (10, 10));
 
     // Nobody asks for them here.
-    for items in [items(), items().share(0, None).remove(0)] {
+    for items in [items(), items().share(0, Told::NOTHING).remove(0)] {
         items.set_size(0, 1, 7);
         assert_eq!(items.found_size(1, 10), 10);
     }
@@ -270,7 +274,7 @@ fn listed_objects_have_their_versions() {
     let mut out = vec![];
     items.write_row(&mut out, 1, "/b/c~w", 1).unwrap();
     assert_eq!(out, b"b/c~w,0,1,0/0\n");
-    let mut view = items.share(0, Some(Told::Versions)).remove(0);
+    let mut view = items.share(0, Told::VERSIONS).remove(0);
     view.set_version(0, 1, "w");
     assert_eq!(version(&view, 1), pair("/b/c", "w"));
     view.end();
@@ -281,14 +285,14 @@ fn listed_objects_have_their_versions() {
     config["item"]["output"] = json!({"path":"/new"});
     let items = Items::from_config(&config, "CREATE").unwrap();
     assert_eq!(item(&items, 0).0, "/new/b/a");
-    let views = items.share(1, Some(Told::Versions));
+    let views = items.share(1, Told::VERSIONS);
     assert_eq!(version(&views[1], 0), pair("/new/b/a", ""));
     views[0].set_version(0, 0, "new");
     assert_eq!(version(&views[1], 0), pair("/new/b/a", "new"));
 
     let file = Input::new(b"bucket,key,size,version_id\nb,a,1,\nb,c~1,1,own\n");
     let items = Items::from_config(&file.config(), "DELETE").unwrap();
-    let view = items.share(0, Some(Told::Versions)).remove(0);
+    let view = items.share(0, Told::VERSIONS).remove(0);
     assert_eq!(version(&view, 0), pair("/b/a", ""));
     assert_eq!(version(&view, 1), pair("/b/c~1", "own"));
     view.set_version(0, 0, "v");
@@ -304,7 +308,7 @@ fn listed_objects_have_their_versions() {
     assert!(existing.has_versions() && existing.has_unlisted(true));
     config["item"]["output"] = json!({"path":"/new"});
     let items = Items::from_config(&config, "CREATE").unwrap();
-    let views = items.share(1, None);
+    let views = items.share(1, Told::NOTHING);
     assert_eq!(version(&views[1], 0), pair("/new/a", ""));
     assert!(!views[1].has_versions() && !views[1].has_unlisted(true));
 }
@@ -412,7 +416,7 @@ fn files_have_the_paths_of_v5() {
             json!({"item":{"output":{"path":base},"naming":{"type":"serial","prefix":prefix}}});
         let items = Items::from_config(&config, "CREATE").unwrap();
         assert_eq!(path(&items, 0), expected, "{base} {prefix}");
-        let views = items.share(1, None);
+        let views = items.share(1, Told::NOTHING);
         assert_eq!(path(&views[1], 0), expected);
     }
     let file = Input::new(b"/data/a,0,1,0/0\nsub/b,0,2,0/0\nc,0,3,0/0\n/d,0,4,0/0\n");
@@ -595,14 +599,15 @@ fn rejects_malformed_inputs_without_disclosing_file_data() {
 }
 
 #[test]
-fn java_csv_create_derives_layer_and_preserves_ranges() {
+fn java_csv_create_derives_layer() {
     let input = Input::new(b"obj,1c,41,5/a\n");
     let mut config = input.config();
     config["item"]["data"] = json!({"size":"1MB","input":{"layer":{"size":33}}});
     config["item"]["output"] = json!({"path":"dest/"});
     let items = Items::from_config(&config, "CREATE").unwrap();
     assert_eq!(item(&items, 0), ("/dest/obj".to_owned(), 41));
-    assert_eq!(row(&items, 0), "dest/obj,1c,41,5/0a\n");
+    // Java keeps the cells, although all of the new object has the same layer.
+    assert_eq!(row(&items, 0), "dest/obj,1c,41,5/0\n");
     let mut scratch = vec![];
     // Captured from CachedDataInput.getLayer(5) via DataItemImpl.read.
     assert_eq!(
@@ -707,5 +712,61 @@ fn a_listing_has_a_bucket_and_no_items_yet() {
         json!({"type":"path"}),
     ] {
         assert!(plan(item.clone()).is_err(), "{item}");
+    }
+}
+
+#[test]
+fn an_update_is_known_to_all_loads_that_share_the_object() {
+    let input = Input::new(b"bucket/a,10,100,0/0\nbucket/b,20,7,2/03\nbucket/c,30,7,0/ff\n");
+    let items = Items::from_config(&input.config(), "UPDATE").unwrap();
+    let [first, second] = items.share(1, Told::STATES).try_into().ok().unwrap();
+    assert!(first.state(2, "", false).is_err());
+    let (old, stamp) = second.state(1, "", true).unwrap();
+    assert_eq!(old.to_string(), "20,7,2/03");
+    assert_eq!(stamp, Some(spt_data::fnv1a_64(b"bucket/b")));
+    // The object has a third cell of four bytes, and the next one is appended.
+    let change = old.draw(1, |_| 0).unwrap();
+    let new = first.change(1, old, |state| state.after(&change));
+    let new = first.change(1, old, |state| state.after(&new.overwrite(9)));
+    assert_eq!(new.to_string(), "20,9,2/07");
+    assert_eq!(second.state(1, "", false).unwrap().0, new);
+    assert_eq!(item(&second, 1), ("/bucket/b".to_owned(), 9));
+    assert_eq!(row(&second, 1), "bucket/b,20,9,2/07\n");
+    assert_eq!(row(&second, 0), "bucket/a,10,100,0/0\n");
+    // What a file really has comes from a read.
+    first.set_size(0, 0, 50);
+    assert_eq!(row(&second, 0), "bucket/a,10,50,0/0\n");
+    second.forget(1);
+    assert_eq!(row(&first, 1), "bucket/b,20,7,2/03\n");
+}
+
+#[test]
+fn the_data_can_be_that_of_a_file() {
+    let data = Input::new(b"0123456789ABCDEF");
+    let config = |layer: usize| {
+        json!({"item": {
+            "output": {"path": "/bucket"},
+            "naming": {"type": "serial", "seed": 2, "radix": 10},
+            "data": {"size": 30, "input": {"file": data.path(), "layer": {"size": layer}}},
+        }})
+    };
+    let payload = |layer| {
+        let items = Items::from_config(&config(layer), "CREATE").unwrap();
+        let mut scratch = Vec::new();
+        let bytes = items.payload(0, "/bucket/3", &mut scratch).unwrap();
+        String::from_utf8(bytes.to_vec()).unwrap()
+    };
+    assert_eq!(payload(10), "345678901234567890123456789012");
+    // The layer repeats a file that is too short.
+    assert_eq!(payload(20), "3456789ABCDEF01230123456789ABC");
+    let mut wrong = config(10);
+    wrong["item"]["data"]["dedupable"] = json!(false);
+    assert!(Items::prepare(&wrong, "CREATE").is_err());
+    let empty = Input::new(b"");
+    for file in [empty.path(), "/", "/nowhere/to/be/found"] {
+        let mut config = config(10);
+        config["item"]["data"]["input"]["file"] = json!(file);
+        let error = Items::prepare(&config, "CREATE").err().unwrap();
+        assert!(matches!(error, ItemError::Inventory(_)), "{file}: {error}");
     }
 }

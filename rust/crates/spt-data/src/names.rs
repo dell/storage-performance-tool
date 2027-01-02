@@ -2,6 +2,7 @@
 //! versions, each answer about an object can name one, and a file can have
 //! another size than that of its list.
 
+use crate::State;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
@@ -20,6 +21,7 @@ type Giver = (usize, u64);
 /// The version is empty for a new object whose answer did not name any.
 pub(crate) type Versions = Latest<String>;
 pub(crate) type Sizes = Latest<usize>;
+pub(crate) type States = Latest<State>;
 
 /// What one load of a step knows of them.
 pub(crate) struct Latest<T> {
@@ -73,6 +75,18 @@ impl<T> Latest<T> {
             Some(known) => *known = (giver, value.into()),
             None => drop(part.insert(row, (giver, value.into()))),
         }
+    }
+
+    /// Keep what `change` makes of the value of the object, or of `first` if it has
+    /// none. In which order operations end does not matter.
+    pub fn change(&self, row: u64, first: T, change: impl FnOnce(T) -> T) -> T
+    where
+        T: Copy,
+    {
+        let mut part = self.part(row).lock().unwrap();
+        let (_, value) = part.entry(row).or_insert(((self.place, 0), first));
+        *value = change(*value);
+        *value
     }
 
     /// Nobody uses this object any more.
