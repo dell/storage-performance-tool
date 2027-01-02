@@ -61,7 +61,7 @@ pub trait Content {
 /// is created. Without `stop`, all of the content is there at the end, as far
 /// as the file system can tell without a sync.
 pub fn create(path: &str, content: &mut impl Content, stop: &AtomicBool) -> Result<u64, Error> {
-    let file = go_on(stop).and_then(|()| open(path.as_ref()));
+    let file = go_on(stop).and_then(|()| open(path.as_ref(), true));
     let mut file = file.map_err(to("open", path))?;
     let mut done = 0;
     loop {
@@ -85,17 +85,26 @@ pub fn copy(source: &str, path: &str, size: u64, stop: &AtomicBool) -> Result<u6
     let mut from = from.map_err(to("open", source))?;
     let about = from.metadata().map_err(to("read", source))?;
     let other = |reason: &str| Err(io::Error::other(reason));
-    let proper = match std::fs::metadata(path) {
+    let proper = match () {
         _ if !about.is_file() => other("it is not a regular file"),
         _ if about.len() < size => other("it has fewer bytes than its list says"),
-        Ok(there) if is_same(source, &about, path, &there) => {
-            other("the copy would replace it, as it has the same place")
-        }
         _ => Ok(()),
     };
     proper.map_err(to("copy", source))?;
-    let file = go_on(stop).and_then(|()| open(path.as_ref()));
+    let file = go_on(stop).and_then(|()| open(path.as_ref(), false));
     let mut file = file.map_err(to("open", path))?;
+    // Only now is it sure where the path leads, as it can have had directories
+    // that were missing.
+    let free = file.metadata().and_then(|there| {
+        if is_same(source, &about, path, &there) {
+            return other("the copy would replace it, as it has the same place");
+        }
+        match there.is_file() && there.len() > 0 {
+            true => file.set_len(0),
+            false => Ok(()),
+        }
+    });
+    free.map_err(to("copy", source))?;
     let mut done = 0;
     while done < size {
         // The system moves the bytes on its own if it can.
@@ -124,12 +133,13 @@ fn is_same(a: &str, _: &std::fs::Metadata, b: &str, _: &std::fs::Metadata) -> bo
     whole(a).is_ok_and(|a| whole(b).is_ok_and(|b| a == b))
 }
 
-fn open(path: &Path) -> io::Result<File> {
+/// Open a file to write it, `empty` or with what is there.
+fn open(path: &Path, empty: bool) -> io::Result<File> {
     let open = || {
         OpenOptions::new()
             .write(true)
             .create(true)
-            .truncate(true)
+            .truncate(empty)
             .open(path)
     };
     match open() {
@@ -446,8 +456,10 @@ mod tests {
         std::os::unix::fs::symlink(&from, at("link")).unwrap();
         #[cfg(not(unix))]
         std::fs::hard_link(&from, at("link")).unwrap();
-        for path in ["a", "./a", "link"] {
-            assert!(fail(&from, &at(path), 5).ends_with("as it has the same place"));
+        // The last one only leads there once its directory exists.
+        for path in ["a", "./a", "link", "none/../a"] {
+            let text = fail(&from, &at(path), 5);
+            assert!(text.ends_with("as it has the same place"), "{text}");
         }
         assert!(std::fs::read(&from).unwrap() == data);
         assert_eq!(std::fs::read(&to).unwrap(), b"");

@@ -175,7 +175,9 @@ impl Settings {
             return Err(NO_POOL.into());
         }
         let items = if settings.has(OpType::Create) {
-            ItemPlan::generated(v, pool.is_some() || settings.deletes.is_some())?
+            // New objects can be where others are that the step does not read.
+            let near = settings.names.path.is_some() || settings.deletes.is_some();
+            ItemPlan::generated(v, near || pool.is_some())?
         } else {
             // Two weights and no PUT, so there is a GET or a STAT.
             pool.take().ok_or(NO_POOL)?

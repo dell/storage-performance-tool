@@ -74,12 +74,7 @@ pub(super) fn settle(text: &str, env: &Environment) -> Result<String> {
             out.push_str(&rest[..rest.len() - tail.len()]);
             tail
         } else if let Some((body, tail)) = expression(rest, "%{") {
-            let value = evaluate(body, env, None)?.text()?;
-            // Its text is no expression.
-            if spt_core::buckets::has_marker(&value) {
-                return Err(INVALID);
-            }
-            out.push_str(&value);
+            put(&mut out, &evaluate(body, env, None)?.text()?, tail)?;
             tail
         } else {
             out.push(next);
@@ -91,6 +86,18 @@ pub(super) fn settle(text: &str, env: &Environment) -> Result<String> {
         return Err(TOO_LARGE);
     }
     Ok(out)
+}
+
+/// Append what an expression gave. It is no expression, also not together with the
+/// text on both sides of it, as somebody would evaluate that later.
+fn put(out: &mut String, value: &str, tail: &str) -> Result<()> {
+    let joins = |text: &str, next: &str| text.ends_with(['$', '#', '%']) && next.starts_with('{');
+    let before = joins(out, value);
+    out.push_str(value);
+    if before || joins(out, tail) || spt_core::buckets::has_marker(value) {
+        return Err(INVALID);
+    }
+    Ok(())
 }
 
 pub(super) fn resolve(input: &str, seed: bool, env: &Environment) -> Result<Value> {
@@ -129,6 +136,10 @@ pub(super) fn resolve(input: &str, seed: bool, env: &Environment) -> Result<Valu
     out.push_str(rest);
     if out.len() > LIMIT {
         return Err(TOO_LARGE);
+    }
+    // What the expressions gave is a plain text.
+    if dynamic(&out) {
+        return Err(INVALID);
     }
     Ok(Value::String(out))
 }

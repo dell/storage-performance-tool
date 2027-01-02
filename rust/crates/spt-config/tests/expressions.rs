@@ -196,6 +196,27 @@ fn local_environment_is_explicit_and_isolated() {
         assert_eq!(item["output"]["path"], settled);
         assert_eq!(item["naming"]["prefix"], settled);
     }
+    // What one gives never makes an expression with the text next to it.
+    for text in [
+        "/a/%{'$'}{this.last()+1}-${1}",
+        "/a/$%{''}{1}${1}",
+        "/a/%{'#'}%{'{1'}}",
+        "/a/%{'$'}{1}",
+        "/a/%{'${1}'}",
+    ] {
+        let mut step = step.clone();
+        for overlay in [
+            json!({"item":{"output":{"path":text}}}),
+            json!({"item":{"naming":{"prefix":text}}}),
+        ] {
+            let merged = step.merge(&overlay);
+            let all = merged.and_then(|()| step.settle_output(&mut HashMap::new()));
+            assert!(
+                all.is_err_and(|e| e.contains("invalid configuration expression")),
+                "{text}"
+            );
+        }
+    }
     assert_eq!(step.values()["item"]["naming"]["seed"], 43);
     assert_eq!(step.evaluate_explicit_seed().unwrap(), Some(43));
     let mut participant = step.for_participant(&[]);

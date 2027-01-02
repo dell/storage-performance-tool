@@ -525,7 +525,8 @@ the whole path of its source below `item.output.path`, as in v5. The metrics cou
   sources below it. If only some sources can be their own copies, there is a warning, and
   these fail without a request. An older version can replace the latest one.
 - Sources of a step with `storage.object.versioning=true` are the listed versions, or the
-  current ones.
+  current ones. If a manifest in `item.input.file` names versions, each step copies these,
+  as its sizes are theirs.
 - The fs driver copies the data itself. It never copies a file onto itself, and a source
   that is shorter than its list says is a failure.
 - SPT refuses copies with `storage.checksum.enabled`, tags, `storage.integrity.mode=metadata`,
@@ -580,8 +581,8 @@ spt run mixed -b bench -e https://store.example -t 16 -d 2m --read-items-file it
   operation takes its turn. That is why DELETE may have a higher percentage
   than PUT only with such a file.
 - PUT and DELETE never touch what GET and STAT read, as long as no object is in
-  both files. With such a file, the names of new objects have a random part
-  after `item.naming.prefix`, and with `--delete-items-file` the names of seeded
+  both files. With such a file, and with `item.input.path` in a script, the names
+  of new objects have a random part after `item.naming.prefix`, and with `--delete-items-file` the names of seeded
   objects have the time of the run, so they never replace those of an earlier
   step.
 - `put-remaining.csv` in the step directory lists every object that the step
@@ -1005,7 +1006,7 @@ UpdateLoad.config({
 
 With versioning, the list of a CREATE step names each object as `/bucket/key~VERSION`.
 Later steps with versioning use exactly this version, or that of a manifest. Without
-versioning, `~VERSION` is a part of the key, and only DELETE, integrity verification and
+versioning, `~VERSION` is a part of the key, and only DELETE, copies, integrity verification and
 steps with tags use the versions of a manifest. So do others with the `s3-aws` driver. If an object got no version and its name
 has a `~`, the list calls its version `null`, as S3 does. New objects only get the names
 of a list. `errors.log` has a warning

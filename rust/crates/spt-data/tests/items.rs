@@ -714,19 +714,24 @@ fn a_copy_has_a_source_and_all_that_it_has() {
     });
     let expected = [("new/d/x", "/d/x"), ("new/y", "/d/y")];
     assert_eq!(places, expected.map(|(a, b)| (a.to_owned(), b.to_owned())));
+    // However many slashes a directory has, a name below it has all of it.
+    for (input, output, place) in [("//d/", "/d//", "/d/x"), ("/d", "/d/x", "/d/x/d/x")] {
+        config["item"]["input"]["path"] = json!(input);
+        config["item"]["output"]["path"] = json!(output);
+        let items = Items::from_config(&config, "CREATE").unwrap();
+        items.local_path(0, &mut path).unwrap();
+        assert_eq!((&*path, &*source(&items, 0, true).0), (place, "/d/x"));
+    }
 
     let input = Input::new(b"bucket,key,size,version_id\nb,k/l,9,w\n");
     let mut config = input.config();
     config["item"]["input"]["path"] = json!("/other");
     config["item"]["output"]["path"] = json!("/to");
     let items = Items::from_config(&config, "CREATE").unwrap();
-    // Only a step that works with versions asks for that of a manifest.
-    assert_eq!(source(&items, 0, false), pair("/b/k/l", ""));
+    // The size of the record is that of its version.
+    assert_eq!(source(&items, 0, false), pair("/b/k/l", "w"));
     assert_eq!(item(&items, 0), ("/to/k/l".into(), 9));
     assert_eq!(buckets(&items), Some(vec!["b".into()]));
-    config["storage"] = json!({"driver":{"type":"s3"},"object":{"versioning":true}});
-    let items = Items::from_config(&config, "CREATE").unwrap();
-    assert_eq!(source(&items, 0, false), pair("/b/k/l", "w"));
 }
 
 #[test]
