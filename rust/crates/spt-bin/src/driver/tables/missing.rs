@@ -1,8 +1,8 @@
 //! A build without the driver refuses its steps.
 use super::*;
 use crate::driver::Step;
-use spt_engine::{Limits, Report};
-use std::sync::{Arc, atomic::AtomicBool};
+use spt_engine::{Control, Limits, Report};
+use std::sync::Arc;
 
 pub(crate) enum Tables {}
 
@@ -40,7 +40,7 @@ pub(crate) fn run(
     _: &Arc<Step>,
     tables: &Arc<Tables>,
     _: Limits,
-    _: &AtomicBool,
+    _: Control<'_>,
 ) -> Result<Report, String> {
     match **tables {}
 }

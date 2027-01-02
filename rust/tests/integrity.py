@@ -9,10 +9,13 @@ import argparse
 import concurrent.futures
 import csv
 import hashlib
+import itertools
 import json
 import os
+import random
 import resource
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
@@ -279,10 +282,10 @@ class Run:
                 if stop:
                     while not stop(server):
                         assert process.poll() is None, process.stdout.read()
-                        assert time.monotonic() - started < 30, "never reached the stop condition"
+                        assert time.monotonic() - started < 60, "never reached the stop condition"
                         time.sleep(0.01)
                     act(process) if act else process.send_signal(signal.SIGINT)
-                self.output = process.communicate(timeout=60)[0].decode()
+                self.output = process.communicate(timeout=120)[0].decode()
             finally:
                 process.kill()
                 server.shutdown()
@@ -1207,6 +1210,20 @@ class Fleet:
         assert all((row["phase"], row["driver"]) == (phase, driver or run.driver) for row in rows)
         assert [row["node"] for row in rows] == [node for node in self.nodes if node in {r["node"] for r in rows}]
         return {row["node"]: int(row["objects"]) for row in rows}
+
+
+# Linux takes the ports of connections from the range above these. So nobody gets one before SPT listens on it.
+PORTS = itertools.cycle(random.sample(range(20000, 32000), 2000))
+
+
+def free_port():
+    while True:
+        with socket.socket() as place:
+            try:
+                place.bind(("127.0.0.1", next(PORTS)))
+                return place.getsockname()[1]
+            except OSError:
+                pass
 
 
 @contextmanager

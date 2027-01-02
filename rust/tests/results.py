@@ -215,8 +215,10 @@ def a_run_that_ended_early_says_why(run, work):
     assert r.params()["lifecycle"]["workload"] == {"state": "STOPPED", "error": "run cancelled"}, r.params()
     assert r.rows("Object Size")["Create"]["Success"] == str(r.total("CountSucc")) != "0", r.output
     r = run(write(400, "--engine-override=load.op.limit.fail.count=3"), mode="refuse-some")
-    assert r.code == 0 and r.warnings()[0] == "Create: 4 requests failed", r.output
-    assert "stopped at its failure limit after 4 failed requests (load.op.limit.fail.count 3)" in r.warnings()[1], r.output
+    # The other lane can have a request under way then.
+    failed = r.total("CountFail")
+    assert r.code == 0 and failed in (4, 5) and r.warnings()[0] == f"Create: {failed} requests failed", r.output
+    assert f"stopped at its failure limit after {failed} failed requests (load.op.limit.fail.count 3)" in r.warnings()[1], r.output
     # A failure between the steps is one of the run.
     r = run(write(5, "--provision-target-bucket=false", "-b", "gone"), storage=mixed.Storage)
     assert r.code == 1 and r.warnings()[0].startswith('The run failed: target bucket "gone" does not exist'), r.output
