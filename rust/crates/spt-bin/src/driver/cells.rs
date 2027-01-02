@@ -2,7 +2,7 @@
 //! that compare it, and copies, which the storage makes. What an operation asks for and what it expects
 //! depends on the state of its object, which its list and the operations
 //! before it tell.
-use super::{carrier::Carrier, split::Sent, *};
+use super::{carrier::Carrier, retry::Asked, split::Sent, *};
 use crate::artifacts::Note;
 use spt_core::range::{Policy, Span};
 use spt_data::{Change, DataInput, ItemError, Layers, State, Wanted};
@@ -435,8 +435,7 @@ pub(crate) struct Lane<C> {
     /// again. Such an attempt needs the same ones, as the storage may have what
     /// was sent before.
     drew: Option<fastrand::Rng>,
-    /// It is one.
-    again: bool,
+    asked: Asked,
     path: String,
     version: String,
     /// What the object becomes a copy of, and its version.
@@ -469,6 +468,9 @@ impl<C: Carrier> Lane<C> {
             plan.items.path(row, path)
         };
         let size = located.map_err(Failure::Fatal)?;
+        if plan.versions && plan.retry.is_some() {
+            self.asked.settle(version);
+        }
         if cells.copies {
             let [source, version] = &mut self.source;
             let found = plan
@@ -502,7 +504,7 @@ impl<C: Carrier> Lane<C> {
         self.stamp = stamp;
         if plan.retry.is_some() {
             match &self.drew {
-                Some(rng) if self.again => self.rng = rng.clone(),
+                Some(rng) if self.asked.again => self.rng = rng.clone(),
                 _ => self.drew = Some(self.rng.clone()),
             }
         }
@@ -705,7 +707,7 @@ impl<C: Carrier> super::retry::Repeating for Lane<C> {
     }
 
     fn attempt(&mut self, tries: u32) {
-        self.again = tries > 0;
+        self.asked.attempt(tries);
     }
 }
 
@@ -720,7 +722,7 @@ impl<W: Workload<Client: Carrier>> Workload for Parted<W> {
             plan: self.1.clone(),
             rng: fastrand::Rng::new(),
             drew: None,
-            again: false,
+            asked: Asked::default(),
             path: String::with_capacity(128),
             version: String::new(),
             source: Default::default(),

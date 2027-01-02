@@ -398,6 +398,7 @@ mod tests {
             output: None,
             repeats: false,
             once: false,
+            leaves: false,
             endless: false,
             range: None,
             splits: false,

@@ -236,6 +236,24 @@ def every_attempt_is_about_the_same_version(run, work):
 
 
 @case
+def operations_beside_it_do_not_change_its_version(run, work):
+    items, = names(work, "items")
+    items.write_text("/fixture/o000,0,16,0/0\n")
+    there = {"/fixture/o000": [("old", b"x" * 16, {})]}
+
+    def what(_, path, n):
+        # The second request fails once the answer to the first one has told its version.
+        time.sleep([0.3, 1, 0][n])
+        return 503 if n == 1 else None
+    for op, method, more in (("read", "GET", []), ("read", "GET", ["--item-data-ranges-random=1"]), ("delete", "DELETE", ["--storage-object-tagging-enabled=true"])):
+        for route in [], [NIC]:
+            r = run(engine(op, f"--item-input-file={items}", "--load-op-recycle-mode=true", "--load-op-limit-count=2", "--storage-object-versioning=true",
+                           *retry(1), *more, *route, threads=2), objects=there, mode=Kept(what), by=Versioned)
+            asked = ["versionId" in seen.target for seen in r.server.seen if seen.method == method and seen.target.startswith("/fixture/o000")]
+            assert r.code == 0 and r.done()[:2] == (2, 0) and asked == [False] * 3, (op, more, r.output, asked)
+
+
+@case
 def every_operation_draws_its_own_ranges(run, work):
     objects = stored(1, 10000)
     items = listed(work, objects)
@@ -520,6 +538,16 @@ def workers_and_loads_look_at_their_own_failures(run, work):
     r = run(stages.script(work, "Weighted", [good, bad], limits={"time": "20s"}), objects=stored(5), mode=Faults(lambda method, path, n: 503 if method == "GET" and n else 0.005))
     # The reads that fail are left out, so they end before that.
     assert r.code == 0 and r.seconds < 21 and r.succeeded()[0][1] > 0, r.output
+    # What fails while a load waits for its end is no reason for that either.
+    loads = [limited(stages.weighted("create", 50, naming={"prefix": name}), count=50, fail={"count": most}) for name, most in (("fast-", 1), ("slow-", 2))]
+
+    def what(method, path, n):
+        time.sleep(0.2 if "fast-" in path else 1.5)
+        return 503
+    r = run(stages.script(work, "Weighted", loads), mode=Faults(what))
+    says = r.says()
+    assert r.code == 1 and says.count("more than load.op.limit.fail.count=1 allows") == 1, says
+    assert says.count("stopped as another load reached a limit for failures") == 1 and "fail.count=2" not in says, says
 
 
 @case

@@ -124,7 +124,12 @@ impl Plan {
     /// What the log says about the failures of a load that ended like this.
     pub fn explain(&self, report: &spt_engine::Report, limit: Option<u64>) -> Vec<Note> {
         let failed = report.totals.failed;
+        let other = self.stage.as_ref().is_some_and(stages::Stage::was_told);
         let stopped = (report.stop == Stop::FailureLimit).then(|| {
+            // Some can still have failed after that.
+            if other {
+                return "the step stopped as another load reached a limit for failures".into();
+            }
             // Nobody asks for the rates once there are too many.
             let rates = self.fail_rate.as_ref().and_then(|seen| seen.get());
             let counted = limit.filter(|limit| failed > *limit);
@@ -135,7 +140,7 @@ impl Plan {
                 (None, Some(limit)) => format!(
                     "the step stopped as {failed} operations failed, more than load.op.limit.fail.count={limit} allows"
                 ),
-                (None, None) => "the step stopped as another load reached a limit for failures".into(),
+                (None, None) => "the step stopped as too many operations failed".into(),
             }
         });
         let again = self.retry.as_ref().and_then(retry::Retry::summary);
@@ -338,6 +343,7 @@ pub struct Lane {
     path: String,
     /// That of the object, if the request can name one.
     version: String,
+    asked: retry::Asked,
     scratch: Vec<u8>,
 }
 
@@ -354,6 +360,10 @@ impl carrier::Direct for Lane {
 
     fn client_mut(&mut self) -> &mut Client {
         self.client.as_mut().expect("an S3 load")
+    }
+
+    fn attempt(&mut self, tries: u32) {
+        self.asked.attempt(tries);
     }
 }
 
@@ -387,6 +397,9 @@ impl Connection for Lane {
         } else {
             plan.items.path(row, &mut self.path)
         };
+        if special && plan.retry.is_some() {
+            self.asked.settle(&mut self.version);
+        }
         let mut size = size.map_err(Failure::Fatal)?;
         let sample = if let Some(client) = &mut self.client {
             let sent = 'sent: {
@@ -482,7 +495,7 @@ pub(crate) fn note(
     );
     // As in v5.
     let ordered = (kind == StepKind::Mixed && settings["load"]["op"]["shuffle"] == true).then_some(
-        "load.op.shuffle has no effect on a mixed step, which always reads and deletes in a random order, and creates objects in the order of their names",
+        "load.op.shuffle has no effect on a mixed step, which always reads in a random order, creates objects in the order of their names, and deletes the oldest ones first",
     );
     let idle = [idle, ordered].into_iter().flatten();
     let idle = idle.map(|text| ("INFO", text.to_owned()));
@@ -580,6 +593,7 @@ impl Workload for Step {
             client: self.client.as_ref().map(ClientConfig::client),
             path: String::with_capacity(128),
             version: String::new(),
+            asked: retry::Asked::default(),
             scratch: Vec::new(),
         })
     }

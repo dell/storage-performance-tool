@@ -97,6 +97,7 @@ mod tests {
             output: None,
             repeats: false,
             once: false,
+            leaves: false,
             endless: false,
             splits: false,
             cells: false,

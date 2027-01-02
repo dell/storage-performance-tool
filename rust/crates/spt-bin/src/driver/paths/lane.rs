@@ -4,6 +4,7 @@ use crate::driver::{
     deletes::Request,
     integrity::{Checker, Judge, Subject, Transport},
     mixed::{Choice, Mix},
+    retry::Asked,
 };
 use spt_data::PreparedPayload;
 use spt_driver_s3::{
@@ -52,6 +53,7 @@ pub(crate) struct Lane {
     mixed: Option<Box<Turn>>,
     /// That of the object, if the request can name one. Empty means the latest.
     version: String,
+    asked: Asked,
 }
 
 /// What a lane of a mixed step does next.
@@ -206,6 +208,7 @@ impl Lane {
                 })
             }),
             version: String::new(),
+            asked: Asked::default(),
         }
     }
 
@@ -330,6 +333,9 @@ impl Connection for Lane {
                 plan.items.path(self.index, path)
             };
             self.size = size.map_err(Failure::Fatal)?;
+            if special && plan.retry.is_some() {
+                self.asked.settle(&mut self.version);
+            }
         }
         // A failed PUT can leave its payload. An operation without one of its
         // own would send that to the object that it only wants to read.
@@ -732,6 +738,13 @@ impl Carrier for Lane {
     fn assign(&mut self, choice: Choice) {
         if let Some(turn) = self.mixed.as_deref_mut() {
             turn.next = Some(choice);
+        }
+    }
+
+    fn attempt(&mut self, tries: u32) {
+        self.asked.attempt(tries);
+        if let Some(checker) = self.checker() {
+            checker.attempt = tries.saturating_add(1);
         }
     }
 

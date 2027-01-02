@@ -137,6 +137,10 @@ impl<C: Carrier> Carrier for Lane<C> {
         self.0.assign(choice);
     }
 
+    fn attempt(&mut self, tries: u32) {
+        self.0.attempt(tries);
+    }
+
     fn checker(&mut self) -> Option<&mut Checker> {
         self.0.checker()
     }

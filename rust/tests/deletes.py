@@ -391,6 +391,14 @@ def every_object_of_a_batch_is_accounted_for(run, work):
 
 
 @case
+def a_setting_without_any_use_is_said(run, work):
+    for delay, times in ("0s", 0), ("1s", 1):
+        r = run(delete(work, held(2), 1, f"--item-output-delay={delay}"), objects=held(2))
+        assert r.code == 0 and not r.objects, r.output
+        assert (r.steps[-1] / "messages.log").read_text().count("item.output.delay has no effect") == times, delay
+
+
+@case
 def refused_objects_stay_within_the_budget(run, work):
     objects = held(7)
     r = run(delete(work, objects, 3, budget=budget(1), **BOTH), objects=objects, damage=refuse("4"))

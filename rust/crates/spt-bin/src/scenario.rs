@@ -1686,7 +1686,8 @@ impl PreparedStep {
         }
         let mut final_row = step.row();
         if let Some(path) = created.filter(|_| whole && !cancelled && !shared) {
-            mixed::conclude(&step.directory, &id, &path, &final_row, report.cut)?;
+            let left = if limits.leaves { report.cut } else { 0 };
+            mixed::conclude(&step.directory, &id, &path, &final_row, left)?;
         }
         if let Some(reason) = step.plan.first_error() {
             let text = format!("{failed} storage operations failed. First error: {reason}");

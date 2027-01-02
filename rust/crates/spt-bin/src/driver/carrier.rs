@@ -73,6 +73,9 @@ pub(crate) trait Carrier: Connection {
     /// What the next operation of a mixed step does, which is not one of a
     /// carried request.
     fn assign(&mut self, _choice: Choice) {}
+    /// Another attempt of an operation of the lane itself begins, after so many
+    /// `tries`.
+    fn attempt(&mut self, _tries: u32) {}
     /// Only in metadata mode.
     fn checker(&mut self) -> Option<&mut Checker> {
         None
@@ -84,6 +87,7 @@ pub(crate) trait Direct: Connection {
     fn client(&self) -> &Client;
     fn client_mut(&mut self) -> &mut Client;
     fn assign(&mut self, _choice: Choice) {}
+    fn attempt(&mut self, _tries: u32) {}
     fn checker(&mut self) -> Option<&mut Checker> {
         None
     }
@@ -156,6 +160,10 @@ impl<C: Direct> Carrier for C {
 
     fn assign(&mut self, choice: Choice) {
         Direct::assign(self, choice);
+    }
+
+    fn attempt(&mut self, tries: u32) {
+        Direct::attempt(self, tries);
     }
 
     fn checker(&mut self) -> Option<&mut Checker> {

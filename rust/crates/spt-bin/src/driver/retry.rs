@@ -142,8 +142,30 @@ impl<C: Carrier + Located> Repeating for C {
     }
 
     fn attempt(&mut self, tries: u32) {
-        if let Some(checker) = self.checker() {
-            checker.attempt = tries.saturating_add(1);
+        Carrier::attempt(self, tries);
+    }
+}
+
+/// The version that the first attempt of an operation asks for, which is empty
+/// for the latest one. The others ask for the same, although an operation
+/// beside this one can have found out about another version by then.
+#[derive(Default)]
+pub(crate) struct Asked {
+    /// The attempt is not the first one.
+    pub again: bool,
+    version: String,
+}
+
+impl Asked {
+    pub fn attempt(&mut self, tries: u32) {
+        self.again = tries > 0;
+    }
+
+    /// Replace the `version` that an attempt would ask for now.
+    pub fn settle(&mut self, version: &mut String) {
+        match self.again {
+            true => version.clone_from(&self.version),
+            false => self.version.clone_from(version),
         }
     }
 }

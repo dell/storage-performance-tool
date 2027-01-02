@@ -735,6 +735,13 @@ def a_mixed_step_has_parts_too(run, work):
         r = run(mixed.script(work, weights, {}, "--load-op-limit-count=200", "--item-data-ranges-threshold=3KB",
                              "--storage-net-http-read-metadata-only=true", *more, pool=pool), objects=objects)
         assert r.code == 0 and not r.count["RANGE"] and r.custody()["requests"]["payloads"] == r.count["PART"] > 0, (r.output, r.custody())
+    # What the stop cut off has created nothing, and that is known.
+    endless = mixed.script(work, {"put": 99, "delete": 1}, {"time": "1s"}, "--item-data-ranges-threshold=30KB", "--storage-driver-limit-multipart-objects=2",
+                           more={"item": {"data": {"size": "300KB"}, "output": {"path": "/fixture"}}})
+    r = run(endless, damage=drawn_out())
+    says = (r.steps[0] / "messages.log").read_text()
+    assert r.code == 0 and r.custody()["cut"] > 0 == r.custody()["failed"], (r.output, r.custody())
+    assert " items the step created" in says and "without waiting" not in says, says
 
 
 @case

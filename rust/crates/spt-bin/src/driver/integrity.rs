@@ -1247,6 +1247,10 @@ impl Direct for Lane {
         &mut self.client
     }
 
+    fn attempt(&mut self, tries: u32) {
+        self.checker.attempt = tries.saturating_add(1);
+    }
+
     fn checker(&mut self) -> Option<&mut Checker> {
         Some(&mut self.checker)
     }

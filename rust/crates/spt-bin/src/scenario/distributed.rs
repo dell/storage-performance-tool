@@ -60,6 +60,8 @@ struct Load {
     repeats: bool,
     /// That, and it lists each of them once.
     once: bool,
+    /// At the end, it does not wait for its operations.
+    leaves: bool,
     /// It repeats them as often as its count or size says, however long that
     /// takes.
     endless: bool,
@@ -274,6 +276,7 @@ impl<'a> DistributedStep<'a> {
                         output: load.output.clone(),
                         repeats: load.recycle && load.items.has_inventory(),
                         once: load.recycle && load.items.has_inventory() && !load.duplicates,
+                        leaves: load.limits.leaves,
                         endless: load.recycle && load.limits.duration.is_none(),
                         range: load.ranges,
                         splits: load.split.is_some(),
@@ -1052,7 +1055,9 @@ impl Collection {
             writeln!(errors, "{}", integrity::damage(corrupt, read))?;
         }
         if let Some(path) = self.created.as_ref().filter(|_| whole) {
-            mixed::conclude(dir, id, path, &row, totals.cut).map_err(io::Error::other)?;
+            // An upload in parts that was cut off creates nothing.
+            let left = if self.loads[0].leaves { totals.cut } else { 0 };
+            mixed::conclude(dir, id, path, &row, left).map_err(io::Error::other)?;
         }
         // A protective Halt on surviving workers is not an operator stop.
         let state = if cancelled || (complete && stopped) {

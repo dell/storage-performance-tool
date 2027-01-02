@@ -299,6 +299,14 @@ impl PreparedStep {
                 .map_err(|_| "cannot write the notes of the step".to_owned())
         };
         note(&client.introduction())?;
+        driver::note(
+            &directory,
+            &id,
+            &redacted,
+            plan.op,
+            StepKind::Ordinary,
+            false,
+        )?;
         if let (Some(share), Some(deletes)) = (&share, &mut plan.deletes) {
             deletes.controller = Some(share.progress.clone());
         }

@@ -453,6 +453,8 @@ struct Signal {
     /// Why, unless the whole step stops.
     told: OnceLock<Stop>,
     stop: AtomicBool,
+    /// It has stopped because of that, and not by itself.
+    obeyed: AtomicBool,
 }
 
 /// The place of a load among the others.
@@ -664,9 +666,17 @@ impl Stage {
     /// Why the load has stopped, if its engine says `stop`.
     pub fn reason(&self, stop: Stop) -> Stop {
         match self.own().told.get() {
-            Some(reason) if stop == Stop::Cancelled => *reason,
+            Some(reason) if stop == Stop::Cancelled => {
+                self.own().obeyed.store(true, Release);
+                *reason
+            }
             _ => stop,
         }
+    }
+
+    /// Whether the load has stopped because of another one.
+    pub fn was_told(&self) -> bool {
+        self.own().obeyed.load(Acquire)
     }
 
     /// The load has ended, with all its operations.
