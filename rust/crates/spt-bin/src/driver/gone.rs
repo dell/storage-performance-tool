@@ -3,8 +3,9 @@
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use tokio::{sync::watch, task::yield_now};
 
-/// Turns begin here if the indexes of the engine come before them, so that the
-/// later one of two operations on an object always has the higher number.
+/// Turns begin after this if the indexes of the engine come before them, so
+/// that the later one of two operations on an object always has the higher
+/// number.
 const LATER: u64 = 1 << 62;
 
 /// All lanes write this, and only after a failure.
@@ -20,6 +21,8 @@ pub(crate) struct Gone {
     left: AtomicU64,
     /// None is left.
     over: watch::Sender<bool>,
+    /// The first turn, which is that of the first row.
+    first: u64,
     turn: Turn,
 }
 
@@ -32,6 +35,7 @@ impl Gone {
             whole: u64::MAX,
             left: AtomicU64::new(rows),
             over: watch::Sender::new(false),
+            first: 0,
             turn: Turn(AtomicU64::new(0)),
         }
     }
@@ -46,8 +50,10 @@ impl Gone {
 
     /// For one that has to know whether an object comes again.
     pub fn counted(rows: u64) -> Self {
+        let first = LATER.next_multiple_of(rows.max(1));
         Self {
-            turn: Turn(AtomicU64::new(LATER)),
+            first,
+            turn: Turn(AtomicU64::new(first)),
             ..Self::new(rows)
         }
     }
@@ -55,7 +61,7 @@ impl Gone {
     /// Whether the objects of this turn had one before, if all turns are
     /// [Self::counted].
     pub fn comes_again(&self, turn: u64) -> bool {
-        turn >= LATER + self.all
+        turn >= self.first + self.all
     }
 
     fn place(&self, row: u64) -> (&AtomicU64, u64) {
@@ -141,6 +147,18 @@ mod tests {
         assert!(gone.is_over() && *gone.watch().borrow());
         assert_eq!(gone.lost(), Some((70, 70)));
         assert_eq!(gone.next(row).await, None);
+    }
+
+    #[tokio::test]
+    async fn the_first_row_has_the_first_turn() {
+        for rows in [1, 3, 64, 1000] {
+            let gone = Gone::counted(rows);
+            for row in 0..rows {
+                let turn = gone.draw();
+                assert!(turn % rows == row && !gone.comes_again(turn) && turn >= LATER);
+            }
+            assert!(gone.comes_again(gone.draw()));
+        }
     }
 
     #[tokio::test]

@@ -415,7 +415,7 @@ impl fmt::Display for RequestError {
                     "the object has other content than it should from byte {at} on"
                 )
             }
-            Self::NoRange(reason) => write!(f, "no range to read, {reason}"),
+            Self::NoRange(reason) => write!(f, "no proper range, {reason}"),
             Self::Delete(reason) => f.write_str(reason),
             Self::NoUpload => f.write_str("the answer does not name the upload that it started"),
             Self::NoETag => f.write_str("the answer has no ETag for the part"),

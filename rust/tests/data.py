@@ -16,7 +16,7 @@ import integrity
 import options
 import stages
 from integrity import fleet
-from rdma_integrity import ENGINE, prepare
+from rdma_integrity import ENGINE, fake, prepare
 from stages import file, load, repeated
 
 KB = 1024
@@ -97,11 +97,13 @@ class Parts:
         if kind == "short":
             parts[-1] = parts[-1][0], parts[-1][1][:-1]
         says = lambda first, part: f"bytes {first}-{first + len(part) - 1}/{len(data)}"
+        if kind == "last":
+            return self.reply(206, parts[-1][1], [*about, *(("Content-Range", says(*part)) for part in parts)])
         if len(parts) == 1 and kind != "fewer":
             return self.reply(206, parts[0][1], [*about, ("Content-Range", says(*parts[0]))])
         lines = [f"\r\n--edge\r\nContent-Type: text/plain\r\nContent-Range: {says(*part)}\r\n\r\n".encode() + part[1]
                  for part in parts]
-        body = b"".join(lines)[2 * (number % 2):] + b"\r\n--edge--\r\n"
+        body = b"".join(lines)[2 * (number % 2):] + {"open": b"\r\n", "more": b"\r\nmore"}.get(kind, b"\r\n--edge--\r\n")
         self.reply(206, body, [*about, ("Content-Type", "multipart/byteranges; boundary=edge")])
 
 
@@ -192,6 +194,11 @@ def cells(text, size):
     return result
 
 
+def shared(device):
+    """For workers that have the same one."""
+    return " ".join(f"{name}={value}" for name, value in device[1].items())
+
+
 @case
 def an_update_replaces_some_cells(run, work):
     made, once, twice = names(work, "made", "once", "twice")
@@ -240,9 +247,13 @@ def an_update_has_the_configured_ranges(run, work):
         ("9000-", "9000-", 1000, 10_000), ("1KB-2KB,100-199", "1024-2048,100-199", 1125, 10_000),
         ("-100-", "10000-", 100, 10_100), ("-100-,-50-", "10000-10099,10100-", 150, 10_150),
         ("0-0,-100-", "0-0,10000-", 101, 10_100), ("9990-10009", "9990-10009", 20, 10_010),
-        ("10000-10004", "10000-10004", 5, 10_005)]):
+        ("10000-10004", "10000-10004", 5, 10_005), ("9990-10009,-10-", "9990-10009,10010-", 30, 10_020),
+        ("-10-,10005-10019", None, 0, 0), ("10000-10009,10010-10019", "10000-10009,10010-10019", 20, 10_020)]):
         out = names(work, f"out{i}")[0]
         r = run(on("update", made, out, fixed=fixed), objects=objects)
+        if wanted is None:
+            assert r.code == 1 and r.done() == (0, 6, 0) and "twice" in r.says() and not r.log, (r.output, r.log)
+            continue
         assert r.code == 0 and r.done() == (6, 0, 6 * bytes_), (fixed, r.output)
         assert sorted(r.asked_for("UPDATE")) == sorted((path, wanted) for path in start), r.log
         assert sorted(rows(out)) == [(*row[:2], size, 0, 0) for row in sorted(rows(made))], rows(out)
@@ -330,11 +341,11 @@ def a_read_can_ask_for_some_ranges(run, work):
     for fixed in ("9999-10000", "10000-", "-10001", "0-10,10-20"):
         r = run(on("read", changed_, fixed=fixed), objects=objects)
         assert r.code == 1 and r.done() == (0, 8, 0) and not r.asked_for("RANGES"), (fixed, r.output)
-    wrong = ["damaged", "moved", "fewer", "twice", "short", "whole"]
+    wrong = ["damaged", "moved", "fewer", "twice", "short", "whole", "last", "open", "more"]
     for kind in wrong + ["turned"]:
         for fixed in ("0-99,200-299,5000-5999", "300-4999"):
             r = run(on("read", changed_, fixed=fixed, verify=True), objects=objects, mode=lambda n, path: kind if n == 3 else None)
-            fine = kind == "turned" or kind == "twice" and "," not in fixed
+            fine = kind == "turned" or kind in ("twice", "last", "open", "more") and "," not in fixed
             assert r.done()[:2] == ((8, 0) if fine else (7, 1)) and r.code == 0, (kind, fixed, r.output, r.says())
     r = run(on("read", changed_, fixed="0-99,200-299"), objects=objects, mode=lambda n, path: "damaged" if n == 3 else None)
     assert r.code == 0 and r.done() == (8, 0, 1600), r.output
@@ -400,6 +411,54 @@ def repeated_updates_add_up(run, work):
         wanted = sum(row[2] for row in rows(out))
         r = run(on("read", out, verify=True), objects=r.objects)
         assert r.code == 0 and r.done() == (7, 0, wanted), (ranges, r.output, r.says())
+
+
+@case
+def a_short_repetition_begins_with_the_first_object(run, work):
+    made, = names(work, "made")
+    r = run(create(7, made))
+    for more in ([], ["--storage-net-interfaces=lo"]):
+        again = ["--load-op-recycle-mode=true", "--load-op-limit-count=4", "--storage-driver-limit-concurrency=1"]
+        after = run(on("update", made, None, *again, *more, random=2), objects=r.objects)
+        assert after.code == 0 and [path for path, _ in after.asked_for("UPDATE")] == [row[0] for row in rows(made)[:4]], after.log
+
+
+@case
+def a_stopped_write_changes_no_list(run, work):
+    """Lanes that wait for their turn have chosen an object, but nobody writes it any more."""
+    again = ["--load-op-recycle-mode=true", "--load-op-recycle-content-update=true", "--load-op-limit-rate=8",
+             "--load-step-limit-time=2s", "--storage-driver-limit-concurrency=10"]
+    for i, (op, more) in enumerate([("create", []), ("update", []), ("create", ["--storage-net-interfaces=lo"]), ("update", ["--storage-net-interfaces=lo"])]):
+        made, out = names(work, f"made{i}", f"out{i}")
+        r = run(create(5, made))
+        if op == "create":
+            made.write_text(made.read_text().replace("/fixture/", ""))
+        place = ["--item-output-path=/fixture"] if op == "create" else []
+        r = run(on(op, made, out, *place, *again, *more), objects=r.objects)
+        assert r.code == 0 and r.done()[0] > 8 and len(rows(out)) == 5, (op, more, r.output)
+        r = run(on("read", out, verify=True), objects=r.objects)
+        assert r.code == 0 and r.done() == (5, 0, 50_000), (op, more, r.output, r.says())
+
+
+@case
+def a_changed_object_is_in_the_list_once(run, work):
+    made, twice, odd = names(work, "made", "twice", "odd")
+    r = run(create(6, made))
+    objects, lines = r.objects, made.read_text().splitlines(keepends=True)
+    twice.write_text("".join([*lines, lines[2].replace(",0/0", ",1/0")]))
+    # An object of 10,000 bytes has 14 cells.
+    odd.write_text("".join([*lines[:5], lines[5].replace(",0/0", ",0/0040")]))
+    renew = ["--load-op-recycle-mode=true", "--load-op-recycle-content-update=true", "--load-op-limit-count=20"]
+    with fleet(work) as workers:
+        for more in ([], workers.args):
+            for items, text in ((twice, "has an object in several rows"), (odd, "items file line 6 names a part that its object does not have")):
+                for args in (on("update", items, None, *more, random=2), on("update", items, None, *more), on("update", items, None, *renew, *more),
+                             on("create", items, None, *renew, *more)):
+                    r = run(args, objects=objects)
+                    assert r.code == 1 and text in r.output and not r.log, (args, r.output, r.log)
+            # Others leave their objects alone.
+            r = run(on("read", twice, None, *more, verify=True), objects=objects)
+            assert r.code == 0 and r.done() == (6, 1, 60_000), (r.output, r.says())
 
 
 @case
@@ -475,6 +534,43 @@ def files_have_ranges_too(run, work):
     for verify, done in ((False, (9, 0)), (True, (8, 1))):
         r = run(fs(on("read", last, fixed="4000-5999", verify=verify)))
         assert r.code == 0 and r.done()[:2] == done and r.done()[2] in (9 * 2000 - 1000, 8 * 2000), (verify, r.output)
+
+
+@case
+def a_verified_file_has_nothing_more(run, work):
+    top, (made, out, last) = work.with_name(f"{work.name}-data"), names(work, "made", "out", "last")
+    fs = lambda args: [*args, "--storage-driver-type=fs"]
+    r = run(fs(create(4, made, path=top)))
+    files = [Path(row[0]) for row in rows(made)]
+    with files[1].open("ab") as f:
+        f.write(b"more")
+    for fixed, good in (None, 3), ("9000-", 3), ("-100", 3), ("0-99", 4), ("9000-9999", 4):
+        r = run(fs(on("read", made, fixed=fixed, verify=True)))
+        assert r.done()[:2] == (good, 4 - good) and r.code == 0, (fixed, r.output)
+        assert good == 4 or "other content than it should from byte 10000 on" in r.says(), r.says()
+    # An update of a whole object leaves nothing of the one before.
+    r = run(fs(on("update", made, out)))
+    assert r.code == 0 and r.done() == (4, 0, 40_000) and all(path.stat().st_size == 10_000 for path in files), r.output
+    # Objects without content.
+    made.unlink()
+    r = run(fs(create(4, made, size="0B", path=f"{top}-0")))
+    files = [Path(row[0]) for row in rows(made)]
+    files[0].write_bytes(b"x")
+    files[1].unlink()
+    files[1].mkdir()
+    r = run(fs(on("read", made, verify=True)))
+    assert r.code == 0 and r.done() == (2, 2, 0) and "cannot verify" in r.says(), (r.output, r.says())
+    # A list with what was left of a file can be used again.
+    made.unlink(), out.unlink()
+    r = run(fs(create(3, made, path=f"{top}-1")))
+    r = run(fs(on("update", made, out, random=14)))
+    r = run(fs(on("update", out, last, random=14)))
+    os.truncate(rows(last)[0][0], 100)
+    out.unlink()
+    r = run(fs(on("read", last, out)))
+    assert r.code == 0 and sorted(row[2] for row in rows(out)) == [100, 10_000, 10_000], (r.output, rows(out))
+    r = run(fs(on("read", out, verify=True)))
+    assert r.code == 0 and r.done() == (3, 0, 20_100), (r.output, r.says())
 
 
 @case
@@ -574,9 +670,48 @@ def other_routes_do_the_same(run, work):
 
 
 @case
+def an_object_without_such_a_range_is_only_a_failure(run, work):
+    """Nobody asks for anything there, and the evidence of the route says so."""
+    made, = names(work, "made")
+    small = made.with_suffix(".small")
+    r = run(create(1, small, size="1B"))
+    objects = dict(r.objects)
+    r = run(create(11, made))
+    objects |= r.objects
+    made.write_text(made.read_text() + small.read_text())
+    device = fake(Run.options)
+    with fleet(work, more=shared(device)) as workers:
+        for more in (["--storage-net-interfaces=lo"], ENGINE):
+            for args in ([], workers.args):
+                for op, kind in (("update", "UPDATE"), ("read", "RANGES")):
+                    r = run(on(op, made, None, *more, *args, random=3), objects=objects, device=device)
+                    assert r.code == 0 and r.done()[:2] == (11, 1) and len(r.asked_for(kind)) == 11, (op, more, r.output, r.says())
+                    assert args or "fewer cells than item.data.ranges.random" in r.says(), r.says()
+                    sent = r.custody()["requests"]
+                    assert sent == {"succeeded": 11, "failed": 0, "payloads": 11}, sent
+
+
+@case
 def workers_know_their_objects(run, work):
     made, once, last = names(work, "made", "once", "last")
-    with fleet(work) as workers:
+    source = work.with_name(f"{work.name}-source")
+    source.write_bytes(os.urandom(3000))
+    device = fake(Run.options)
+    with fleet(work, more=shared(device)) as workers:
+        # They all have the file with the data. The updates go over HTTP.
+        for more in (["--item-data-input-file=" + str(source)], ENGINE):
+            r = run(create(30, made, *more, *workers.args), device=device)
+            assert r.code == 0, r.output
+            for which in ({"random": 6}, {"fixed": "-10-"}, {}):
+                after = run(on("update", made, once, *more, *workers.args, **which), objects=r.objects, device=device)
+                assert after.code == 0 and after.done()[:2] == (30, 0), (more, which, after.output)
+                plain = [] if more == ENGINE else more
+                again = run(on("read", once, None, *plain, *workers.args, verify=True), objects=after.objects)
+                assert again.code == 0 and again.done()[:2] == (30, 0), (more, which, again.output, again.says())
+                once.unlink()
+            made.unlink()
+        r = run(create(3, made, "--item-data-input-file=/nowhere", *workers.args))
+        assert r.code == 1 and "item.data.input.file" in r.output and not r.count["PUT"], r.output
         r = run(create(30, made, *workers.args))
         assert r.code == 0, r.output
         r = run(on("update", made, once, *workers.args, random=6), objects=r.objects)
@@ -626,7 +761,10 @@ def what_has_no_meaning_is_refused(run, work):
          "only changes what a load creates or replaces as a whole"),
         (on("update", made, None, "--load-op-recycle-mode=true", "--load-op-recycle-content-update=true", "--load-op-limit-count=9", random=1),
          "only changes what a load creates or replaces as a whole"),
-        (on("read", made, None, "--item-data-ranges-threshold=1000B", random=1), "item.data.ranges"),
+        (on("read", made, None, "--item-data-ranges-threshold=1000B", random=1), "item.data.ranges.threshold cannot divide reads"),
+        (on("read", made, None, "--item-data-ranges-threshold=1000B", random=1, verify=True), "item.data.ranges.threshold cannot divide reads"),
+        (on("update", made, None, "--storage-driver-type=s3-aws", "--storage-object-tagging-enabled=true"),
+         "load.op.type=update needs storage.object.tagging.enabled=false"),
         (on("create", made, None, "--load-op-recycle-mode=true", "--load-op-recycle-content-update=true", "--load-op-limit-count=9",
             "--item-data-ranges-threshold=1000B"), "writes whole objects and needs item.data.ranges.threshold=0"),
     ):

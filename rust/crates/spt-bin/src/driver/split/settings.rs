@@ -67,6 +67,11 @@ impl Settings {
         if Policy::from_config(v)?.is_some() {
             return Err("load.op.read.range conflicts with active item.data.ranges fixed, random or threshold settings".into());
         }
+        if op == OpType::Read && cells::is_ranged(v)? {
+            return Err(format!(
+                "{THRESHOLD} cannot divide reads that have item.data.ranges.random or item.data.ranges.fixed"
+            ));
+        }
         // A mixed step stores and reads objects.
         let mixed = kind == StepKind::Mixed;
         if whole(v, if mixed { OpType::Create } else { op }).is_some() {

@@ -313,7 +313,8 @@ fn transports(
     let done = number(18)?;
     let possible = match ops {
         [OpType::Create | OpType::Read] if !parts => sum == done,
-        [OpType::Create | OpType::Read] => sum <= done,
+        // Other updates have no data.
+        [OpType::Create | OpType::Read | OpType::Update] if parts => sum <= done,
         [_] => sum == 0,
         _ => sum <= done,
     };
@@ -383,6 +384,7 @@ mod tests {
             endless: false,
             range: None,
             splits: false,
+            cells: false,
             disabled: false,
             paths,
         }

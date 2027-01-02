@@ -4,7 +4,8 @@ use crate::{
     CHUNK_SIZE, DEFAULT_LAYER_SIZE, DEFAULT_SEED, Layers, SeedRingBuffer, generate_data, layers,
 };
 use serde_json::Value;
-use std::{fs::File, io::Read};
+use spt_integrity::publish::open;
+use std::io::Read;
 
 /// A prepared CREATE body. Keep the lane's scratch unchanged until the
 /// request has consumed it. Contiguous unstamped data stays in the ring.
@@ -156,8 +157,9 @@ impl DataInput {
                 SeedRingBuffer::new(*seed, size, zeros, self.dedupable)
                     .map_err(|e| ItemError::Configuration(e.to_string()))
             }
+            // As in v5, none of its layers gets additional zeros.
             Initial::File(path) => read(path, self.size)
-                .map(|data| SeedRingBuffer::of(data, self.compressibility))
+                .map(|data| SeedRingBuffer::of(data, 0.))
                 .map_err(|reason| {
                     ItemError::Inventory(format!("cannot use item.data.input.file, {reason}"))
                 }),
@@ -172,7 +174,8 @@ impl DataInput {
 
 /// The first `size` bytes of a file, which are repeated if it has fewer.
 fn read(path: &str, size: usize) -> Result<Vec<u8>, String> {
-    let open = File::open(path).and_then(|file| Ok((file.metadata()?, file)));
+    // This does not wait for somebody to write into a pipe.
+    let open = open(path.as_ref()).and_then(|file| Ok((file.metadata()?, file)));
     let (about, file) = open.map_err(|e| format!("which cannot be opened ({})", e.kind()))?;
     if !about.is_file() {
         return Err("which is not a regular file".into());

@@ -9,6 +9,7 @@ const INVALID: &str = "invalid resolved participant configuration";
 
 impl Config {
     /// Reject host paths, recursion and unresolved identifiers before admission.
+    /// Only the source of generated data is a file that each host has to have.
     pub fn check_participant(&self) -> Result<(), String> {
         check_scope(&self.values)
     }
@@ -58,7 +59,6 @@ fn check_scope(v: &Value) -> Result<(), String> {
     for path in [
         "/item/input/file",
         "/item/output/file",
-        "/item/data/input/file",
         "/load/op/delete/input/file",
         "/storage/auth/file",
         "/run/scenario",
@@ -186,7 +186,6 @@ mod tests {
             ("/load/step/id", json!("a\nb")),
             ("/item/input/file", json!("/private-marker")),
             ("/item/output/file", json!("/private-marker")),
-            ("/item/data/input/file", json!("/private-marker")),
             ("/storage/auth/file", json!("/private-marker")),
             ("/load/op/delete/input/file", json!("/private-marker")),
             (

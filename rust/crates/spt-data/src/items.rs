@@ -9,6 +9,7 @@ use serde_json::Value;
 use spt_core::{OpType, buckets::Buckets, versions};
 use spt_integrity::{Completion, Record, publish::open};
 use std::{
+    hash::BuildHasher,
     io::{self, Write},
     sync::Arc,
 };
@@ -162,6 +163,40 @@ pub struct ItemPlan {
     paths: Vec<String>,
     ring: Option<DataInput>,
     versions: bool,
+    /// The step changes the objects, so each has to have one row that fits it.
+    changes: bool,
+}
+
+/// Finds out whether a list has an object twice. It keeps a number for each
+/// name, which is long enough that two names never share one.
+#[derive(Default)]
+pub struct Once {
+    hashers: [std::hash::RandomState; 2],
+    seen: Vec<u128>,
+}
+
+impl Once {
+    /// The next object has this path.
+    pub fn add(&mut self, path: &str) {
+        let [high, low] = self.hashers.each_ref().map(|hasher| hasher.hash_one(path));
+        self.seen.push(u128::from(high) << 64 | u128::from(low));
+    }
+
+    /// After all of them.
+    pub fn check(mut self) -> Result<(), String> {
+        self.seen.sort_unstable();
+        if self.seen.windows(2).all(|pair| pair[0] != pair[1]) {
+            return Ok(());
+        }
+        Err("the item list has an object in several rows, and the step changes the data of its objects, for which each needs one row".into())
+    }
+}
+
+fn odd(row: u64) -> String {
+    format!(
+        "items file line {} names a part that its object does not have",
+        row + 1
+    )
 }
 
 impl ItemPlan {
@@ -280,6 +315,7 @@ impl ItemPlan {
             paths: vec![format!("/{bucket}")],
             ring: None,
             versions: false,
+            changes: false,
         })
     }
 
@@ -413,7 +449,30 @@ impl ItemPlan {
             paths,
             ring,
             versions: versions::are_used(config),
+            changes: false,
         })
+    }
+
+    /// The step changes the data of the objects. Then a list cannot have any of
+    /// them twice, as nobody could say what it has in the end.
+    pub fn changed_once(self) -> Self {
+        Self {
+            changes: true,
+            ..self
+        }
+    }
+
+    /// The object in the row that [Self::preview_path] has shown last, for
+    /// [Once], if the step changes it. Versions in a list make no difference.
+    pub fn changed<'a>(&self, path: &'a str) -> Option<&'a str> {
+        let path = || {
+            if self.versions {
+                versions::split(path).0
+            } else {
+                path
+            }
+        };
+        self.changes.then(path)
     }
 
     /// Resolve a path during preflight without opening a payload ring or
@@ -425,6 +484,9 @@ impl ItemPlan {
             (Input::Generated(names), None) => join(buf, &self.paths[0], names.prefix()),
             (Input::File(_) | Input::Existing(_), Some((index, bytes))) => {
                 let row = Row::parse(bytes, index)?;
+                if self.changes && row.is_odd() {
+                    return Err(odd(index));
+                }
                 file_path(buf, &self.paths, self.ring.is_some(), row.name);
             }
             _ => return Err("unexpected item source for preflight".into()),
@@ -479,7 +541,13 @@ impl ItemPlan {
         self.open_until(&|| false)
     }
 
-    pub fn open_until(self, stop: &dyn Fn() -> bool) -> Result<Items, ItemError> {
+    pub fn open_until(mut self, stop: &dyn Fn() -> bool) -> Result<Items, ItemError> {
+        if self.changes
+            && let Input::File(path) = &self.source
+            && let Some(list) = self.once(path, stop).map_err(ItemError::Inventory)?
+        {
+            self.source = Input::Received(list);
+        }
         let source = match self.source {
             Input::Generated(names) => Source::Generated(names),
             Input::Received(inventory) => Source::File(inventory),
@@ -506,6 +574,11 @@ impl ItemPlan {
             Source::File(file) if self.versions => Source::Versioned(file),
             source => source,
         };
+        if let Source::File(file) | Source::Versioned(file) = &source
+            && let Some(row) = file.odd().filter(|_| self.changes)
+        {
+            return Err(ItemError::Inventory(odd(row)));
+        }
         let ring = self.ring.as_ref().map(DataInput::ring).transpose()?;
         Ok(Items {
             source,
@@ -514,6 +587,24 @@ impl ItemPlan {
             ring,
             ends: false,
         })
+    }
+
+    /// Open the item file at `file`, which has each object once. None for a
+    /// manifest.
+    fn once(&self, file: &str, stop: &dyn Fn() -> bool) -> Result<Option<Manifest>, String> {
+        let open = open(file.as_ref());
+        let open = open.map_err(|e| format!("cannot open items file ({})", e.kind()))?;
+        if is_manifest(&open) {
+            return Ok(None);
+        }
+        let (mut once, mut path) = (Once::default(), String::new());
+        let list = Manifest::visited(open, stop, |name| {
+            path.clear();
+            file_path(&mut path, &self.paths, self.ring.is_some(), name);
+            once.add(self.changed(&path).unwrap_or(&path));
+        })?;
+        once.check()?;
+        Ok(Some(list))
     }
 }
 
@@ -620,12 +711,7 @@ impl Items {
                 let state = if create {
                     State::new(listed.offset, listed.size as u64, listed.layer)
                 } else {
-                    State::listed(&listed).ok_or_else(|| {
-                        format!(
-                            "items file line {} names a part that its object does not have",
-                            row + 1
-                        )
-                    })?
+                    State::listed(&listed).ok_or_else(|| odd(row))?
                 };
                 Ok((state, stamp))
             })?,
@@ -661,16 +747,22 @@ impl Items {
 
     /// The object at `row` gets other content, which begins so many bytes later
     /// in the data. Only for a load that can [Self::share] states with itself.
-    pub fn renew(&self, row: u64, by: u64) {
-        let states = self.notes().and_then(|notes| notes.states.as_ref());
-        if let Some(states) = states
-            && let Ok((listed, _)) = self.state(row, "", false)
-        {
-            states.change(row, listed, |mut state| {
-                // As in v5. An item list has no others.
-                state.offset = state.offset.wrapping_add(by) & i64::MAX as u64;
-                state
-            });
+    /// Returns what it was before.
+    pub fn renew(&self, row: u64, by: u64) -> Option<State> {
+        let states = self.notes()?.states.as_ref()?;
+        let (before, _) = self.state(row, "", false).ok()?;
+        states.change(row, before, |mut state| {
+            // As in v5. An item list has no others.
+            state.offset = state.offset.wrapping_add(by) & i64::MAX as u64;
+            state
+        });
+        Some(before)
+    }
+
+    /// Nobody has written the new content, so the object still is what it was.
+    pub fn restore(&self, row: u64, before: State) {
+        if let Some(states) = self.notes().and_then(|notes| notes.states.as_ref()) {
+            states.change(row, before, |_| before);
         }
     }
 

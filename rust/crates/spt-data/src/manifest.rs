@@ -1,6 +1,6 @@
 //! Legacy CsvItemInput and DataItemImpl records, not integrity manifests.
 //! No header, quoting or skipped lines. Never include input text in errors.
-use crate::SizeBounds;
+use crate::{SizeBounds, State};
 use spt_core::buckets::Buckets;
 use spt_integrity::publish::{open, read_at};
 use std::fs::File;
@@ -14,6 +14,8 @@ const MAX_OFFSETS: usize = 1 << 18;
 struct Listed<'a> {
     size: u64,
     name: &'a str,
+    /// It names a part that its object does not have.
+    odd: bool,
 }
 
 /// Returns the row's length and what it lists, or nothing at the end.
@@ -41,6 +43,7 @@ fn read_row<'a>(
     let listed = Listed {
         size: row.size as u64,
         name: row.name,
+        odd: row.is_odd(),
     };
     Ok((n, Some(listed)))
 }
@@ -143,12 +146,20 @@ pub(crate) struct Manifest {
     bare: bool,
     /// Those that the paths of the others start with.
     buckets: Buckets,
+    /// The first row that names a part that its object does not have.
+    odd: Option<u64>,
 }
 
 impl Manifest {
-    pub(crate) fn from_file(
+    pub(crate) fn from_file(file: File, cancelled: impl FnMut() -> bool) -> Result<Self, String> {
+        Self::visited(file, cancelled, |_| {})
+    }
+
+    /// The same, and show `visit` the name in each row.
+    pub(crate) fn visited(
         file: File,
         mut cancelled: impl FnMut() -> bool,
+        mut visit: impl FnMut(&str),
     ) -> Result<Self, String> {
         let meta = file.metadata().map_err(|_| "cannot inspect items file")?;
         if !meta.is_file() {
@@ -160,6 +171,7 @@ impl Manifest {
         let mut sizes = SizeBounds::default();
         let mut bare = false;
         let mut buckets = Buckets::default();
+        let mut odd = None;
         let mut pos = 0u64;
         let mut line = Vec::new();
         loop {
@@ -172,6 +184,10 @@ impl Manifest {
                 break;
             };
             sizes.record(listed.size);
+            visit(listed.name);
+            if listed.odd {
+                odd.get_or_insert(count);
+            }
             if has_path(listed.name) {
                 buckets.add(first_segment(listed.name));
             } else {
@@ -199,7 +215,12 @@ impl Manifest {
             sizes,
             bare,
             buckets,
+            odd,
         })
+    }
+
+    pub(crate) fn odd(&self) -> Option<u64> {
+        self.odd
     }
 
     pub(crate) fn buckets(&self) -> &Buckets {
@@ -329,6 +350,11 @@ impl<'a> Row<'a> {
         })
     }
 
+    /// Whether it names a part that its object does not have.
+    pub(crate) fn is_odd(&self) -> bool {
+        self.mask != "0" && State::listed(self).is_none()
+    }
+
     /// A new object with these settings, no part of which has had an update.
     pub(crate) fn whole(self) -> Self {
         Self { mask: "0", ..self }
@@ -351,7 +377,13 @@ impl<'a> Row<'a> {
         Some(mask)
     }
 
+    /// Write the row for the object at `path`, which has this `size` now.
     pub(crate) fn write(&self, out: &mut impl Write, path: &str, size: usize) -> io::Result<()> {
+        if size != self.size
+            && let Some(state) = State::listed(self)
+        {
+            return writeln!(out, "{path},{}", state.resized(size as u64));
+        }
         write!(out, "{path},{:x},{size},{:x}/", self.offset, self.layer)?;
         // Java Hex.decodeHex pads odd strings on the left. BitSet.toByteArray
         // removes trailing zero bytes (little endian), not leading zeroes.

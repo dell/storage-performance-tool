@@ -42,6 +42,8 @@ const LINE: usize = 1024;
 
 const HEAD: &str = "one of its parts has no proper head";
 const RANGES: &str = "its ranges are not the requested ones";
+const EARLY: &str = "it ended too early";
+const SEVERAL: &str = "it says in several ways which ranges it has";
 
 struct Answer<'a> {
     status: u16,
@@ -159,8 +161,19 @@ impl<'a> Answer<'a> {
         }
     }
 
-    fn end(&self, result: Result<(), Fault>) -> Result<(), RequestError> {
+    fn end(&mut self, result: Result<(), Fault>) -> Result<(), RequestError> {
         let invalid = |reason| Err(RequestError::Range(reason));
+        let several = self.status == self.wanted && self.boundary.is_some();
+        if several && result.is_ok() && self.failure.is_none() {
+            // The last line needs no break.
+            if self.stage != Stage::End && !self.line.is_empty() {
+                let line = std::mem::take(&mut self.line);
+                self.line(line.trim_ascii_end());
+            }
+            if self.stage != Stage::End {
+                self.fail(EARLY);
+            }
+        }
         match result {
             Err(fault) => match (fault.cause, self.failure) {
                 (Cause::Framing, _) => invalid("it is not valid HTTP"),
@@ -177,7 +190,7 @@ impl<'a> Answer<'a> {
                 Some(reason) => Err(reason),
                 // Its list says that the object has more.
                 None if self.wanted == 200 && self.left > 0 => Err(RequestError::Differs(self.at)),
-                None if self.left > 0 || !self.missing.is_empty() => invalid("it ended too early"),
+                None if self.left > 0 || !self.missing.is_empty() => invalid(EARLY),
                 None => Ok(()),
             },
         }
@@ -194,17 +207,29 @@ impl Visitor for Answer<'_> {
         if self.status != 206 {
             return;
         }
+        // Any of them alone says which bytes follow.
+        let known = self.part.is_some() || self.boundary.is_some();
         if name.eq_ignore_ascii_case("content-range") {
-            self.range(value);
-            self.begin();
-        } else if name.eq_ignore_ascii_case("content-type") {
-            self.boundary = boundary(value);
+            match known {
+                false => self.range(value),
+                true => self.fail(SEVERAL),
+            }
+        } else if name.eq_ignore_ascii_case("content-type")
+            && let Some(boundary) = boundary(value)
+        {
+            match known {
+                false => self.boundary = Some(boundary),
+                true => self.fail(SEVERAL),
+            }
         }
     }
 
     fn body(&mut self, mut data: &[u8]) {
         if self.status != self.wanted {
             return;
+        }
+        if self.boundary.is_none() && self.part.is_some() {
+            self.begin();
         }
         while !data.is_empty() && self.failure.is_none() {
             match self.stage {
@@ -239,7 +264,10 @@ impl Visitor for Answer<'_> {
     fn refuses(&self) -> bool {
         // All of an error has to come for the next request on the connection.
         let good = match self.status {
-            206 => self.wanted == 206 && (self.boundary.is_some() || self.stage != Stage::Boundary),
+            206 => {
+                let known = self.boundary.is_some() || self.part.is_some();
+                self.wanted == 206 && (known || self.stage != Stage::Boundary)
+            }
             200..300 => self.wanted == self.status,
             _ => true,
         };
@@ -446,6 +474,13 @@ mod tests {
         let early = Err(RequestError::Range("it ended too early"));
         assert_eq!(good(&[&a, &b, &end]), early);
         assert_eq!(good(&[&a, &b, &c[..c.len() - 4].to_vec()]), early);
+        // All ranges are there, but something else was to come.
+        assert_eq!(good(&[&a, &b, &c]), early);
+        for rest in ["--x y", "--x y\r\nContent-Range: bytes 0-0/10\r\n"] {
+            assert_eq!(good(&[&a, &b, &c, &rest.into()]), early);
+        }
+        let other = good(&[&a, &b, &c, &b"something".to_vec()]);
+        assert!(matches!(other, Err(RequestError::Range(_))), "{other:?}");
         let ranges = Err(RequestError::Range(RANGES));
         assert_eq!(good(&[&a, &a, &b, &c, &end]), ranges);
         assert_eq!(good(&[&part("2-6/10", &bytes(2, 6))]), ranges);
@@ -470,14 +505,23 @@ mod tests {
 
     #[test]
     fn only_what_was_requested_counts() {
+        const ONE: (&str, &str) = ("Content-Range", "bytes 3-6/7");
+        const PARTS: (&str, &str) = ("Content-Type", "multipart/byteranges; boundary=a");
+        const OTHER: (&str, &str) = ("Content-Type", "text/plain");
         let wanted = [span(3, 6)];
         let get = |head| judge(true, &wanted, head, &bytes(3, 6));
         assert_eq!(get((206, &[("Content-Range", "bytes 3-6/7")])), Ok(()));
         let range = |reason| Err(RequestError::Range(reason));
         assert_eq!(get((200, &[])), range("its status is not 206"));
         assert_eq!(get((206, &[])), range("it has no Content-Range"));
-        let twice = [("Content-Range", "bytes 3-6/7"); 2];
-        assert!(matches!(get((206, &twice)), Err(RequestError::Range(_))));
+        assert_eq!(get((206, &[ONE, ONE])), range(SEVERAL));
+        // The data would only be that of the last one.
+        let both = [("Content-Range", "bytes 0-1/7"), ONE];
+        let answer = judge(true, &[span(0, 1), span(3, 6)], (206, &both), &bytes(3, 6));
+        assert_eq!(answer, range(SEVERAL));
+        assert_eq!(get((206, &[ONE, PARTS])), range(SEVERAL));
+        assert_eq!(get((206, &[PARTS, ONE])), range(SEVERAL));
+        assert_eq!(get((206, &[ONE, OTHER])), Ok(()));
         assert!(get((206, &[("Content-Range", "bytes 3-6/6")])).is_err());
         assert_eq!(get((404, &[])), Err(RequestError::Http(404)));
         let all = |size: u64, head, body: &[u8]| {

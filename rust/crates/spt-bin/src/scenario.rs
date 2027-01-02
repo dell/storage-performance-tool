@@ -634,6 +634,7 @@ impl ValidatedLoad {
         let ranges = ranges::Settings::parse(v, op, kind)?;
         let cells = cells::Settings::parse(v, op, kind)?;
         let renews = cells::renews(v, op, kind)?;
+        let changes = renews || op == OpType::Update && cells.is_some();
         let split = split::Settings::parse(v, op, kind)?;
         let deletes = removal::Settings::parse(v, op, kind)?;
         let mut integrity = integrity::Settings::parse(v, op, kind)?;
@@ -676,6 +677,10 @@ impl ValidatedLoad {
         let items = match kind {
             StepKind::Weighted => items.apart(),
             _ => items,
+        };
+        let items = match changes {
+            true => items.changed_once(),
+            false => items,
         };
         // The lists of a mixed step never end, and its items are always new.
         let finite = items.has_inventory() && mixed.is_none();
@@ -1087,10 +1092,7 @@ impl ValidatedLoad {
         if let Some(split) = split {
             payloads.split = split.fit(&payloads.sizes)?;
         }
-        if let Some(cells) = &cells {
-            if payloads.split.is_some() && cells.is_ranged() {
-                return Err("item.data.ranges.threshold cannot divide reads that have item.data.ranges.random or item.data.ranges.fixed".into());
-            }
+        if cells.is_some() {
             // RDMA moves no parts of objects.
             let sizes = payloads.sizes.iter_mut();
             sizes.for_each(|(op, _)| *op = OpType::Stat);

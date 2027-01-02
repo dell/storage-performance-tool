@@ -2,7 +2,7 @@
 //! reads that compare it. What an operation asks for and what it expects
 //! depends on the state of its object, which its list and the operations
 //! before it tell.
-use super::{carrier::Carrier, *};
+use super::{carrier::Carrier, split::Sent, *};
 use crate::artifacts::Note;
 use spt_core::range::{Policy, Span};
 use spt_data::{Change, DataInput, ItemError, Layers, State, Wanted};
@@ -65,7 +65,7 @@ impl Cover {
             Value::Null => Vec::new(),
             Value::String(text) => text.split(',').map(str::trim).collect(),
             Value::Array(all) => {
-                let all = all.iter().map(Value::as_str);
+                let all = all.iter().map(|one| Some(one.as_str()?.trim()));
                 all.collect::<Option<_>>().ok_or(LIST)?
             }
             _ => return Err(LIST.into()),
@@ -130,7 +130,8 @@ impl Settings {
         };
         let refusal = if reads && appends {
             "can only append to an object with load.op.type=update"
-        } else if tags {
+        } else if tags || updates && sdk && v["storage"]["object"]["tagging"]["enabled"] == true {
+            // That driver would replace the data, and has no request for tags alone.
             "needs storage.object.tagging.enabled=false"
         } else if spt_core::in_metadata_mode(v) {
             "needs storage.integrity.mode=none"
@@ -175,8 +176,14 @@ impl Settings {
             verify,
             layers,
             mock,
+            sent: Sent::default(),
         })
     }
+}
+
+/// Whether the operations of a load are about parts of their objects.
+pub(crate) fn is_ranged(v: &Value) -> Result<bool, String> {
+    Ok(Cover::parse(&v["item"]["data"]["ranges"])? != Cover::Whole)
 }
 
 /// Whether the reads of a load have to be what their objects should be.
@@ -238,6 +245,8 @@ pub(crate) struct Cells {
     /// None if nobody needs their bytes.
     pub layers: Option<Layers>,
     mock: bool,
+    /// An operation without a proper range has no request.
+    pub sent: Sent,
 }
 
 /// What an operation does with its object.
@@ -249,12 +258,26 @@ pub(crate) struct Work {
     pub spans: Vec<Span>,
     /// Compare what comes.
     pub verify: bool,
+    /// Then nothing may come after this, if the operation goes to the end.
+    pub end: Option<u64>,
+    pub ranged: bool,
 }
 
 impl Cells {
     /// Whether the operations are about parts of their objects.
     pub fn is_ranged(&self) -> bool {
         self.cover != Cover::Whole
+    }
+
+    /// Whether the last bytes of an object belong to what is read of it.
+    fn goes_to_the_end(&self) -> bool {
+        match &self.cover {
+            Cover::Whole => true,
+            Cover::Random(_) => false,
+            Cover::Fixed(all) => all
+                .iter()
+                .any(|range| matches!(range, Fixed::From(_) | Fixed::Last(_))),
+        }
     }
 
     /// Choose what an operation does with an object that has this `state`.
@@ -304,13 +327,13 @@ impl Cells {
                         }
                         Fixed::Last(n) => (size.checked_sub(n).ok_or(OUTSIDE)?, n, format!("-{n}")),
                         Fixed::Append(n) => {
-                            // Each begins where the one before it ends. A server
+                            // Each begins where those before it end. A server
                             // can only tell the length of the last one by itself.
                             let first = end;
-                            end = end.checked_add(n).ok_or(OUTSIDE)?;
+                            let after = end.checked_add(n).ok_or(OUTSIDE)?;
                             let last = match i + 1 == all.len() {
                                 true => String::new(),
-                                false => (end - 1).to_string(),
+                                false => (after - 1).to_string(),
                             };
                             (first, n, format!("{first}-{last}"))
                         }
@@ -319,12 +342,13 @@ impl Cells {
                     // An update can make the object longer, but leaves no gap.
                     let fits = match range {
                         Fixed::Append(_) => true,
-                        _ if updates => first <= state.size,
+                        _ if updates => first <= end,
                         _ => span.last() < state.size,
                     };
                     if !fits {
                         return Err(OUTSIDE);
                     }
+                    end = end.max(span.last() + 1);
                     spans.push(span);
                     let _ = write!(text, "{comma}{own}");
                 }
@@ -446,7 +470,7 @@ impl<C: Carrier> Lane<C> {
     ) -> Result<u64, RequestError> {
         match opened {
             Some(opened) => opened?,
-            None => self.carrier.open().await?,
+            None => self.open().await?,
         }
         let plan = self.plan.clone();
         let cells = plan.cells.as_ref().expect("a load with cells");
@@ -461,7 +485,19 @@ impl<C: Carrier> Lane<C> {
             task,
         };
         let version = &mut self.version;
-        self.carrier.pieces(&self.path, version, pieces).await
+        let sent = self.carrier.pieces(&self.path, version, pieces).await;
+        cells.sent.count(sent.is_ok(), true);
+        sent
+    }
+
+    async fn open(&mut self) -> Result<(), RequestError> {
+        let opened = self.carrier.open().await;
+        if opened.is_err()
+            && let Some(cells) = &self.plan.cells
+        {
+            cells.sent.count(false, false);
+        }
+        opened
     }
 }
 
@@ -485,10 +521,14 @@ impl<C: Carrier> Connection for Lane<C> {
 
     async fn prepare(&mut self, index: u64) -> Result<(), Failure> {
         self.begin(index).await?;
-        let turn = self.turn.as_mut().expect("it has just begun");
-        match &mut turn.opened {
-            Ok(opened) => *opened = Some(self.carrier.open().await),
-            Err(_) => self.carrier.leave(),
+        let proper = self.turn.as_ref().is_some_and(|turn| turn.opened.is_ok());
+        if !proper {
+            self.carrier.leave();
+            return Ok(());
+        }
+        let now = self.open().await;
+        if let Some(turn) = &mut self.turn {
+            turn.opened = Ok(Some(now));
         }
         Ok(())
     }
@@ -524,6 +564,8 @@ impl<C: Carrier> Connection for Lane<C> {
                 stamp: self.stamp,
                 spans: std::mem::take(&mut self.spans),
                 verify: cells.verify,
+                end: (cells.verify && cells.goes_to_the_end()).then_some(state.size),
+                ranged: cells.is_ranged(),
             };
             let (path, buffer) = (&mut self.path, &mut self.body);
             let sample = files::work(&plan, files, work, path, buffer).await?;
@@ -612,6 +654,7 @@ mod tests {
             verify: false,
             layers: None,
             mock: false,
+            sent: Sent::default(),
         })
     }
 

@@ -72,22 +72,28 @@ impl Requests {
 /// What a plan has of a load that sends large objects in parts.
 pub(crate) struct Split {
     pub settings: Settings,
-    succeeded: AtomicU64,
-    failed: AtomicU64,
-    payloads: AtomicU64,
+    sent: Sent,
 }
 
 impl Split {
     pub fn new(settings: Settings) -> Self {
         Self {
             settings,
-            succeeded: AtomicU64::new(0),
-            failed: AtomicU64::new(0),
-            payloads: AtomicU64::new(0),
+            sent: Sent::default(),
         }
     }
+}
 
-    fn count(&self, good: bool, payload: bool) {
+/// Counts the requests of a load whose operations do not have one each.
+#[derive(Default)]
+pub(crate) struct Sent {
+    succeeded: AtomicU64,
+    failed: AtomicU64,
+    payloads: AtomicU64,
+}
+
+impl Sent {
+    pub fn count(&self, good: bool, payload: bool) {
         if good {
             self.succeeded.fetch_add(1, Relaxed);
             self.payloads.fetch_add(payload.into(), Relaxed);
@@ -107,16 +113,30 @@ impl Split {
     }
 }
 
+impl Plan {
+    /// Those of a load that counts them.
+    pub fn sent(&self) -> Option<Requests> {
+        let split = self.split.as_ref().map(|split| &split.sent);
+        let cells = self.cells.as_ref().map(|cells| &cells.sent);
+        Some(split.or(cells)?.requests())
+    }
+}
+
 /// The requests of a load whose settings ask for parts. If all its objects are
-/// too small for that, each operation was one request.
+/// too small for that, each operation was one request. With `paths`, they also
+/// have to agree with what those have counted.
 pub(crate) fn requests(
     plan: &Plan,
+    paths: bool,
     metrics: &StepMetrics,
     totals: &CustodyTotals,
 ) -> Option<Requests> {
+    if paths && plan.cells.is_some() {
+        return plan.sent();
+    }
     let settings = plan.parts?;
     Some(match &plan.split {
-        Some(split) => split.requests(),
+        Some(split) => split.sent.requests(),
         None => Requests {
             succeeded: totals.accepted,
             failed: totals.failed,
@@ -178,7 +198,7 @@ impl Shared {
     /// failed, its route has counted a request.
     fn miss<E>(&self, opened: &Result<(), E>) {
         if opened.is_err() {
-            self.split().count(false, false);
+            self.split().sent.count(false, false);
         }
     }
 
@@ -616,7 +636,7 @@ impl<C: Carrier + by_bucket::Located> Lane<C> {
         running.end(sample.is_some());
         let op = choice.map_or(plan.op, |choice| choice.op);
         let split = shared.split();
-        split.count(sample.is_some(), split.settings.moves(op));
+        split.sent.count(sample.is_some(), split.settings.moves(op));
         let path = carrier.path();
         shared.record(choice.as_ref(), path, self.shard, duration, sample.copied());
         desk.end(sample.is_some());
@@ -778,7 +798,7 @@ impl<C: Carrier + by_bucket::Located> Lane<C> {
         };
         shared.flies(shard, object.choice.as_ref(), false);
         desk.leave();
-        shared.split().count(result.is_ok(), false);
+        shared.split().sent.count(result.is_ok(), false);
         let [latency, ttfb] = opened.map_or([0; 2], |()| self.carrier.times());
         let unsent = result.as_ref().is_err_and(RequestError::is_unsent);
         Managed {
@@ -913,7 +933,7 @@ impl<C: Carrier + by_bucket::Located> Lane<C> {
         let timing = clock.stop(times[0]);
         shared.flies(self.shard, choice, false);
         desk.leave();
-        shared.split().count(sent.is_ok(), true);
+        shared.split().sent.count(sent.is_ok(), true);
         let end = match sent {
             Ok(()) => {
                 let receipt = reply.receipt();

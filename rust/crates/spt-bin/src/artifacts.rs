@@ -4,8 +4,7 @@ use crate::driver::{
     listing::Found,
     paths::evidence::{self, End, Requests},
     ranges::evidence as ranges,
-    split::{self, Split},
-    tables,
+    split, tables,
 };
 use serde_json::{Value, json};
 use spt_core::WorkerFile;
@@ -360,7 +359,7 @@ pub(crate) fn finish(
         .filter_map(|(i, load)| {
             let plan = &load.step.plan;
             let ranges = || plan.ranges.as_ref()?.counts().attempts.sum();
-            let parts = || plan.split.as_ref().map(Split::requests);
+            let parts = || plan.sent();
             let requests = match &plan.deletes {
                 Some(deletes) => Some(Requests::Repeated(deletes.attempts())),
                 None => (ranges().map(Requests::Repeated)).or_else(|| parts().map(Requests::Parts)),
@@ -397,7 +396,8 @@ pub(crate) fn finish(
     let listed = loads.iter().filter_map(|load| load.step.plan.listed());
     let parts = |load: &Finished<'_>| {
         let Finished { step, report, .. } = load;
-        split::requests(&step.plan, &step.metrics, &report.totals)
+        let paths = step.paths.is_some();
+        split::requests(&step.plan, paths, &step.metrics, &report.totals)
     };
     let mut total = custody(
         report,

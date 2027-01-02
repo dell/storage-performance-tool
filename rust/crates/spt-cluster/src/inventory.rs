@@ -251,10 +251,16 @@ impl LinearPlan<'_> {
     ) -> Result<Vec<Inventory>, String> {
         let mut path = String::new();
         if !spt_data::is_manifest(&file) {
-            return self.divide(file, cancel, |index, row| {
+            let mut once = spt_data::Once::default();
+            let shares = self.divide(file, cancel, |index, row| {
                 items.preview_path(Some((index, row)), &mut path)?;
+                if let Some(object) = items.changed(&path) {
+                    once.add(object);
+                }
                 validate(&path)
-            });
+            })?;
+            once.check()?;
+            return Ok(shares);
         }
         let divided = self.scatter_manifest(source, None, |record| {
             going_on(cancel)?;

@@ -65,6 +65,8 @@ struct Load {
     range: Option<driver::ranges::Settings>,
     /// It sends large objects in parts.
     splits: bool,
+    /// Its operations do so on a bound route.
+    cells: bool,
     /// Beside the others it gets no operation.
     disabled: bool,
     /// For each participant, if it chooses the NICs of the load.
@@ -263,6 +265,7 @@ impl<'a> DistributedStep<'a> {
                         endless: load.recycle && load.limits.duration.is_none(),
                         range: load.ranges,
                         splits: load.split.is_some(),
+                        cells: load.cells.is_some(),
                         disabled: kind == StepKind::Weighted
                             && load.stage.is_some_and(|stage| !stage.has_weight()),
                         paths: Vec::new(),

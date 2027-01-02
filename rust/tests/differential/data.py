@@ -73,6 +73,10 @@ case("damage", NEW, CHECK, step("read"), done=[FINE, (17, 3), FINE],
 case("other-data", NEW, step("update", random=3), CHECK, done=[FINE] * 3, chance=True, more={"input": {"seed": "12345abcde"}})
 case("small-layers", NEW, step("update", random=3), CHECK, done=[FINE] * 3, chance=True, more={"input": {"layer": {"size": "1KB"}}})
 case("data-of-a-file", NEW, step("update", fixed=["100-4999"]), step("update", random=3), CHECK, done=[FINE] * 4, chance=True, source=True)
+case("compressible-data", NEW, step("update", random=6), CHECK, done=[FINE] * 3, chance=True, more={"input": {"compressibility": 0.5}})
+# The layers of a file have no zeros of their own.
+case("compressible-data-of-a-file", NEW, step("update", random=6), step("update", random=12), CHECK, done=[FINE] * 4, chance=True, source=True,
+     more={"input": {"compressibility": 0.5}})
 case("workers", NEW, step("update", random=6), CHECK, done=[FINE] * 3, chance=True, nodes=2)
 
 
@@ -97,7 +101,7 @@ class Pair(mixes.Pair):
         if case["source"]:
             # The same for everybody.
             (staged / "source").write_bytes(bytes(i * i % 251 for i in range(3000)))
-            more = {"input": {"file": "STAGED/source"}}
+            more.setdefault("input", {})["file"] = "STAGED/source"
         script, before = "", "STAGED/old.csv" if old else None
         for i, settings in enumerate(steps):
             settings = copy.deepcopy(settings)

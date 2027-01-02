@@ -235,12 +235,13 @@ impl Job {
                 };
                 layers.fill(wanted, out).map_err(io::Error::other)
             };
-            sample.bytes = fs::update(path, parts, &mut self.scratch, fill, stop)?;
+            sample.bytes = fs::update(path, parts, !work.ranged, &mut self.scratch, fill, stop)?;
             return Ok(sample);
         }
         let mut differs = |at, bytes: &[u8]| layers?.differs(state, at, bytes);
         let check = work.verify.then_some(&mut differs as fs::Check<'_>);
-        let contents = fs::read_parts(path, parts, &mut self.scratch, check, self.began, stop)?;
+        let (end, buffer) = (work.end, &mut self.scratch);
+        let contents = fs::read_parts(path, parts, buffer, check, end, self.began, stop)?;
         sample.bytes = contents.bytes;
         sample.latency_us = micros(self.began.elapsed());
         sample.first_byte_us = contents.first.map(micros);

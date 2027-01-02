@@ -23,8 +23,8 @@ reserves `spt node --worker-session` for private control over one-way pipes
 and authenticated RPCs. The private protocol supports preparing and
 starting individual native steps and fetching their terminal files.
 Only trusted launchers may send work. A worker can contact configured
-S3 endpoints. It accepts no scripts or controller-supplied host paths.
-Use plain `spt node` for REST.
+S3 endpoints. It accepts no scripts, and the only host path that it takes from a controller
+is that of `item.data.input.file`, which it reads. Use plain `spt node` for REST.
 
 ## Run a local step
 
@@ -421,15 +421,22 @@ list that the last UPDATE has written. Reads with an older one fail. Use the sam
 `item.data.input` settings in all these steps.
 
 - The ranges of an operation make one request. A READ needs an answer with exactly those
-  ranges, in any order, with status 206. An operation fails without a request if the object does not
+  ranges, in any order, with status 206. A server may join ranges, and only the bytes of the
+  ranges themselves count. An operation fails without a request if the object does not
   have the bytes, if two ranges have a byte in common, or if the object has fewer than N cells.
+- The list for a step that changes data can have each object only once. Otherwise the step
+  does not start, as nobody could say what the object has in the end.
+- An UPDATE changes the current version of an object, also if the list names another one. So
+  use the list of the last UPDATE with versioning as well.
 - Repeated updates of an object wait for each other, as in v5. So no more of them go on at the
   same time than there are objects.
+- A file has to end where its list says. An UPDATE of a whole file cuts off what it has beyond
+  that, and a READ with `item.data.verify` fails, also if it asks for ranges such as `5000-` or `-100`.
 - Mixed steps, metadata integrity mode, tags and `load.op.read.range` do not go with ranges,
   updates or `item.data.verify`. Neither does an integrity manifest with updates and
   `item.data.verify`, as it does not say what the objects have.
 - The `s3-aws` driver only updates whole objects. With `s3-rdma`, reads of ranges and all
-  updates use HTTP, and `item.data.verify` is refused.
+  updates use HTTP. Both refuse `item.data.verify`.
 - `load.op.recycle.content.update` needs a step with a single load and whole objects, without
   `item.data.ranges.threshold`.
 - `item.data.verify` has no effect with `item.data.dedupable=false` or the mock, and

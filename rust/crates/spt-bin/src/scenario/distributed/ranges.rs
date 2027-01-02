@@ -98,6 +98,7 @@ mod tests {
             repeats: false,
             endless: false,
             splits: false,
+            cells: false,
             disabled: false,
             range: range.map(|length| Settings {
                 policy: Policy::new(length, None, 1).unwrap(),

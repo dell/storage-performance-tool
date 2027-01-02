@@ -265,7 +265,8 @@ impl Receipt {
         let mut moved = Vec::with_capacity(n);
         let mut kept = Vec::with_capacity(n);
         let mut others = rows;
-        for (load, counts) in expected.loads.iter().zip(&loads) {
+        for (i, (load, counts)) in expected.loads.iter().zip(&loads).enumerate() {
+            let counted = load.splits || load.cells && expected.paths(i).is_some();
             let (rows, rest) = others.split_at(load.ops.len());
             others = rest;
             let of = |wanted: &'static [OpType]| {
@@ -273,7 +274,7 @@ impl Receipt {
                 let rows = rows.filter(move |(_, op)| wanted.contains(op));
                 sum(rows.map(|(row, _)| row), "/operations/success_count")
             };
-            if counts.requests.is_some() && !load.splits {
+            if counts.requests.is_some() && !counted {
                 return Err(INVALID);
             }
             let once = load.output.is_some() && load.repeats && expected.integrity.is_none();

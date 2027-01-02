@@ -17,7 +17,7 @@ mod state;
 pub use bounds::{SizeBounds, size_exponent};
 pub use bucket_set::BucketSet;
 pub use canonical::{Origin, is_manifest, visit_manifest};
-pub use items::{ItemError, ItemPlan, Items, Told, UNLISTED};
+pub use items::{ItemError, ItemPlan, Items, Once, Told, UNLISTED};
 pub use layers::{Layers, Wanted};
 pub use manifest::{item_size, open_existing, visit_inventory};
 pub use payload::{DataInput, PreparedPayload};

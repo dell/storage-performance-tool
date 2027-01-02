@@ -2,6 +2,7 @@
 //! next operation on an object waits until the one before it has ended.
 //! Otherwise nobody could say what the object has in the end.
 use super::{by_bucket::Located, gone::Gone, *};
+use spt_data::State;
 use std::{future::poll_fn, pin::Pin, task::Poll};
 use tokio::{
     sync::{AcquireError, OwnedSemaphorePermit, Semaphore},
@@ -81,8 +82,33 @@ impl Serial {
 pub(crate) struct Lane<C> {
     lane: C,
     plan: Arc<Plan>,
+    /// What the object in a row was before it got other content, which nobody
+    /// has asked for yet.
+    before: Option<(u64, State)>,
     /// The right to the object of the operation.
     held: Option<OwnedSemaphorePermit>,
+}
+
+impl<C> Lane<C> {
+    /// Give the object of this turn the content that the operation sends. It
+    /// can still end before that, so this comes as late as possible.
+    fn renew(&mut self, turn: u64) {
+        let plan = &self.plan;
+        let gone = plan.gone.as_ref();
+        if plan.renews && gone.is_some_and(|gone| gone.comes_again(turn)) {
+            let row = plan.row(turn);
+            let before = plan.items.renew(row, fastrand::u64(..));
+            self.before = before.map(|before| (row, before));
+        }
+    }
+}
+
+impl<C> Drop for Lane<C> {
+    fn drop(&mut self) {
+        if let Some((row, before)) = self.before.take() {
+            self.plan.items.restore(row, before);
+        }
+    }
 }
 
 impl<C: Located> Located for Lane<C> {
@@ -105,9 +131,6 @@ impl<C: Connection> Connection for Lane<C> {
         let serial = plan.serial.as_ref().expect("a load with one at a time");
         let gone = plan.gone.as_ref().expect("a load that repeats its objects");
         let (turn, held) = serial.next(gone, |index| plan.row(index)).await?;
-        if plan.renews && gone.comes_again(turn) {
-            plan.items.renew(plan.row(turn), fastrand::u64(..));
-        }
         self.held = Some(held);
         Some(turn)
     }
@@ -121,10 +144,13 @@ impl<C: Connection> Connection for Lane<C> {
     }
 
     async fn prepare(&mut self, index: u64) -> Result<(), Failure> {
+        self.renew(index);
         self.lane.prepare(index).await
     }
 
     fn claimed(&mut self) {
+        // From here on, an operation that does not succeed has failed.
+        self.before = None;
         self.lane.claimed();
     }
 
@@ -134,8 +160,15 @@ impl<C: Connection> Connection for Lane<C> {
     }
 
     async fn issue(&mut self, index: u64) -> Result<Sample, Failure> {
+        if !C::DEFER_CLAIM {
+            self.renew(index);
+            self.before = None;
+        }
         let result = self.lane.issue(index).await;
-        self.held = None;
+        // Otherwise the others learn of a failure only when it is settled.
+        if !C::DEFER_CLAIM {
+            self.held = None;
+        }
         result
     }
 
@@ -153,6 +186,7 @@ impl<W: Workload> Workload for Serially<W> {
         Ok(Lane {
             lane: self.0.connect(shard, lane)?,
             plan: self.1.clone(),
+            before: None,
             held: None,
         })
     }
