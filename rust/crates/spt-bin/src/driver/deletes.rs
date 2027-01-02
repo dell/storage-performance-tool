@@ -22,7 +22,7 @@ pub(crate) use budget::{Outcome, Tally};
 pub(crate) use detail::{Findings, Summary, describe};
 use journal::{End, Entry, Journal};
 use presence::Marks;
-pub(crate) use settings::Settings;
+pub(crate) use settings::{Settings, are_asked};
 pub(crate) use share::{Done, Times};
 use share::{History, PACE};
 

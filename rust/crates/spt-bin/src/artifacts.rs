@@ -10,6 +10,7 @@ use crate::driver::{
 use serde_json::{Value, json};
 use spt_core::WorkerFile;
 use spt_engine::{Report, Stop};
+use spt_integrity::Completion;
 use spt_metrics::native::{BUCKETS_STEADY, BUCKETS_TOTAL, BucketNotes, BucketSource, Rows};
 use spt_results::{ENGINES, INDEX, PARAMS};
 use std::{
@@ -83,42 +84,50 @@ pub fn open_beside(step: &Path, id: &str, settings: &[Value]) -> Result<PathBuf,
 
 /// Refuse an item list that is a result file in the directory of any step,
 /// which can run at the same time, or in the `home` of the run. Writing the
-/// result would replace the list, or the list would keep it from its name.
+/// result would replace the list, or the list would keep it from its name. The
+/// same is true of the completion record that some steps write beside theirs.
 pub(crate) fn check_outputs<'a>(
     home: &Path,
-    lists: impl IntoIterator<Item = &'a Path>,
+    lists: impl IntoIterator<Item = (&'a Path, bool)>,
 ) -> Result<(), String> {
-    let summary = spt_results::stored(home);
-    let summary = summary.file_name().unwrap_or_default().to_string_lossy();
-    let of_run = [INDEX, PARAMS, ENGINES, &*summary];
-    for list in lists {
-        let name = list.file_name().unwrap_or_default().to_string_lossy();
-        let of_run = of_run.iter().any(|own| own.eq_ignore_ascii_case(&name));
-        let name = name.to_ascii_lowercase();
-        let of_step = RESULTS.contains(&&*name)
-            || WorkerFile::registered(&name).is_some()
-            || deletes::is_result(&name);
-        let of_delete = deletes::is_list(&name);
-        if !(of_run || of_step || of_delete) {
-            continue;
+    for (list, recorded) in lists {
+        check_output(home, list, "item.output.file")?;
+        if recorded {
+            let record = Completion::path(list);
+            check_output(home, &record, "the completion record of item.output.file")?;
         }
-        // An empty one is the working directory.
-        let parent = Path::new(".").join(list.parent().unwrap_or(Path::new("")));
-        let parent = parent.canonicalize();
-        let parent = parent.map_err(|_| "cannot create fresh item output")?;
-        let is = |dir: &Path, known: &Path| known.canonicalize().is_ok_and(|known| known == dir);
-        let steps = home.join("log");
-        let whose = match parent.parent() {
-            _ if of_run && is(&parent, home) => "the run",
-            Some(above) if of_step && is(above, &steps) => "a step",
-            Some(above) if of_delete && is(above, &steps) && deletes::is_in(&parent) => "a step",
-            _ => continue,
-        };
-        return Err(format!(
-            "item.output.file cannot be a result file of {whose}"
-        ));
     }
     Ok(())
+}
+
+fn check_output(home: &Path, file: &Path, what: &str) -> Result<(), String> {
+    let summary = spt_results::stored(home);
+    let summary = summary.file_name().unwrap_or_default().to_string_lossy();
+    let name = file.file_name().unwrap_or_default().to_string_lossy();
+    let of_run = [INDEX, PARAMS, ENGINES, &*summary]
+        .iter()
+        .any(|own| own.eq_ignore_ascii_case(&name));
+    let name = name.to_ascii_lowercase();
+    let of_step = RESULTS.contains(&&*name)
+        || WorkerFile::registered(&name).is_some()
+        || deletes::is_result(&name);
+    let of_delete = deletes::is_list(&name);
+    if !(of_run || of_step || of_delete) {
+        return Ok(());
+    }
+    // An empty one is the working directory.
+    let parent = Path::new(".").join(file.parent().unwrap_or(Path::new("")));
+    let parent = parent.canonicalize();
+    let parent = parent.map_err(|_| "cannot create fresh item output")?;
+    let is = |dir: &Path, known: &Path| known.canonicalize().is_ok_and(|known| known == dir);
+    let steps = home.join("log");
+    let whose = match parent.parent() {
+        _ if of_run && is(&parent, home) => "the run",
+        Some(above) if of_step && is(above, &steps) => "a step",
+        Some(above) if of_delete && is(above, &steps) && deletes::is_in(&parent) => "a step",
+        _ => return Ok(()),
+    };
+    Err(format!("{what} cannot be a result file of {whose}"))
 }
 
 /// `settings` has those of the step and then of its loads. As in v5, loads with

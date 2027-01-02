@@ -223,7 +223,7 @@ program.destroy();
 - `--trace-file FILE` also writes everything that SPT prints to a file, with the time (UTC)
   of each line. That includes what a script prints, and its programs after `inheritIO()`.
   An older trace with this name is replaced, or kept with `--trace-append`. SPT knows it by
-  its first line and never writes into any other file that exists. Unlike in v5, a run does
+  its first lines and never writes into any other file that exists. Unlike in v5, a run does
   not make a trace by itself.
 - `--generate-only` writes the steps of a run to `spt-scenario-<run ID>.js` in the current
   directory, prints them and runs nothing. `--keep-scenario` writes them and runs them.

@@ -317,8 +317,10 @@ fn open_trace(trace: &spt_cli::Trace) -> io::Result<(fs::File, bool)> {
         fs::create_dir_all(parent)?;
     }
     let mut options = fs::OpenOptions::new();
-    // Reading shows what is in the very file that this writes. Not all devices allow it.
-    let known = fs::metadata(&trace.path).is_ok_and(|file| !file.is_file());
+    // Reading shows what is in the very file that this writes. Not all devices allow it,
+    // and nobody has to allow it for an empty file.
+    let known = fs::metadata(&trace.path);
+    let known = known.is_ok_and(|file| !file.is_file() || file.len() == 0);
     options.create(true).write(true);
     options.append(trace.append).read(!known);
     #[cfg(unix)]

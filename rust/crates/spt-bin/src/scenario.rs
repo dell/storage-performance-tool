@@ -1155,6 +1155,14 @@ impl ValidatedLoad {
     }
 }
 
+impl PreparedLoad {
+    /// The file that lists its objects, and whether a completion record comes
+    /// with that.
+    fn list(&self) -> Option<(&std::path::Path, bool)> {
+        Some((self.output.as_deref()?, self.integrity.is_some()))
+    }
+}
+
 impl PreparedStep {
     fn targets(&mut self) -> impl Iterator<Item = &mut driver::Target> {
         let targets = self.loads.iter_mut().map(|load| load.target.as_mut());
@@ -1182,7 +1190,7 @@ impl PreparedStep {
         // A worker leaves the files of the loads to its controller.
         let beside = if share.is_none() {
             let ids = self.loads.iter().map(|load| &load.id);
-            let lists = self.loads.iter().filter_map(|load| load.output.as_deref());
+            let lists = self.loads.iter().filter_map(PreparedLoad::list);
             loads::open_beside(&dir, &self.id, ids, lists, &self.documents)?
         } else {
             Vec::new()

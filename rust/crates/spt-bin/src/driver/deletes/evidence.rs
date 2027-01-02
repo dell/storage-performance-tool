@@ -45,10 +45,12 @@ pub(crate) fn is_list(name: &str) -> bool {
     name == SELECTION || record.as_os_str() == name || is_table(name, RESIDUAL)
 }
 
-/// Whether the directory is that of a step that deletes. It has the list of
-/// the objects from its start.
+/// Whether the directory is that of a step that deletes, as its settings say.
+/// Other steps can have several documents of those, and it has one.
 pub(crate) fn is_in(dir: &Path) -> bool {
-    dir.join(SELECTION).exists()
+    let settings = std::fs::read_to_string(dir.join("config.yaml")).unwrap_or_default();
+    let settings = serde_yaml_ng::from_str::<serde_json::Value>(&settings);
+    settings.is_ok_and(|v| super::are_asked(&v))
 }
 
 /// Whether this is `table` of the step or of one of its engines.
