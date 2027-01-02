@@ -506,7 +506,6 @@ def steps_that_cannot_work_are_refused(run, work):
     objects = stored(5)
     some = listing(work, objects, objects, "some")
     same = {"output": file(work / "same.csv")}
-    endless = repeated("read", input=file(some))
     again = {"input": file(some), "output": {"path": "/fixture/a,b"}}
     bare = work.with_name("bare.csv")
     bare.write_text("k,0,5,0/0\n")
@@ -516,10 +515,6 @@ def steps_that_cannot_work_are_refused(run, work):
             ("Weighted", [], {}, "needs 1 to 64 loads, add each with append()"),
             ("Pipeline", [load("create", 1)] * 65, {}, "needs 1 to 64 loads"),
             ("Pipeline", [load("create", 5), load("create")], {}, "load 2: only the first load of a pipeline can be a CREATE"),
-            ("Pipeline", [load("create"), load("read")], {}, "load 1: specify a count, duration"),
-            ("Pipeline", [load("create"), limited(load("read"), fail={"count": 5})], {}, "load 1: specify a count, duration"),
-            # It would hand its objects over at its end.
-            ("Pipeline", [endless, load("delete", 1)], {}, "load 1: specify a count, duration"),
             ("Pipeline", [load("create", 5), load("blow")], {}, "load 2: "),
             # Nobody could list what the last load has deleted.
             ("Pipeline", [load("create", 3, naming={"prefix": "a,b"}), load("delete", output=file(work / "gone.csv"))], {},

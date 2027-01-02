@@ -267,10 +267,11 @@ impl PreparedStep {
     pub(super) fn run_deletes(
         mut self,
         directory: PathBuf,
-        cancel: &AtomicBool,
+        control: Control,
         publish: &Publisher,
         share: Option<Share<'_>>,
     ) -> Result<(), String> {
+        let cancel = control.cancel;
         let began = Instant::now();
         let PreparedLoad {
             id,
@@ -346,14 +347,14 @@ impl PreparedStep {
                     evidence: None,
                 };
                 let work = Deleting(Arc::new(work), step.clone());
-                spt_engine::run(Arc::new(work), limits, cancel)?
+                spt_engine::run(Arc::new(work), limits, control)?
             } else if step.selects() {
                 let work = Arc::new(Selecting(step.clone()));
                 let work = Deleting(work, step.clone());
-                spt_engine::run(Arc::new(work), limits, cancel)?
+                spt_engine::run(Arc::new(work), limits, control)?
             } else {
                 let work = Deleting(step.clone(), step.clone());
-                spt_engine::run(Arc::new(work), limits, cancel)?
+                spt_engine::run(Arc::new(work), limits, control)?
             }
         };
         // The measured time is over before anything looks at the result.
@@ -474,7 +475,7 @@ impl PreparedStep {
             reconciled: known && tally.unresolved == 0,
             succeeded: ok,
             failed,
-            nothing: !idle && deletes.controller.is_some(),
+            nothing: !idle && (deletes.controller.is_some() || report.is_cut_short()),
             error,
         };
         set_state(&mut final_row, verdict.state());

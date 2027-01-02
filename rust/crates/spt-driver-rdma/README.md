@@ -36,7 +36,9 @@ fit fails at once. A failed cleanup ends every wait.
 
 ## Pool lifetime
 
-One engine account covers the worker process. Preparation recomputes
+One engine account covers a step. Steps that run at the same time in one
+process have an account each, and a later one gets no memory that the pools of
+others may still map, so that together they leave the reserve free. Preparation recomputes
 [pool demand](../spt-nic/README.md#pool-demand) with the selected page
 size, then checks locked memory and the per-driver allocations. Each
 pool has a separate limit. Outstanding mappings reduce both available

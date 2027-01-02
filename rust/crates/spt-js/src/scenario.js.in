@@ -1,7 +1,9 @@
 // Private host bindings. Only the curated globals below are scenario API.
 (host => {
     "use strict";
-    const { step, exec, sleep, home, env, lookup, nanoTime, print, recording } = host;
+    const { step, start, wait, exec, mkdirs, sleep, home, directory, env, lookup, nanoTime, print, recording } = host;
+    // Only on hosts where a script can start programs.
+    const { spawn, line, exited, end } = host;
     const stringify = JSON.stringify;
     const isObject = value => value !== null && typeof value === "object" && !Array.isArray(value);
 
@@ -21,54 +23,82 @@
         return JSON.parse(encode(settings));
     }
 
+    function millis(timeout, unit) {
+        if (!(timeout >= 0) || typeof unit?.toMillis !== "function") {
+            throw new TypeError("Expected a timeout and a TimeUnit");
+        }
+        return unit.toMillis(timeout);
+    }
+
+    const USED = "this step object has already run; a step object runs once. " +
+        "Build a step with config() for each run and call run() on a step that has not run.";
+
     // Every config() and append() stays apart. Only the host knows that
     // "load-op-type" and {load: {op: {type: ...}}} are the same setting, and
     // has to apply them in this order.
-    function load(name, supported, configs = [], appended = []) {
-        function unsupported() {
-            throw new Error(name + " is unsupported by the linear scenario runtime");
+    function load(name, configs = [], appended = []) {
+        // What was started has a number.
+        let used = false, id;
+        function begin(how) {
+            if (used) throw new Error(USED);
+            used = !recording;
+            return how(name, encode([configs, appended]));
         }
-        function run() {
-            if (!supported) unsupported();
-            step(name, encode([configs, appended]));
+        function over(ms) {
+            if (id === undefined) throw new Error(used ? USED : name + ": start() has to come before await()");
+            return wait(id, ms);
         }
         return Object.freeze({
             config(patch) {
                 if (appended.length) throw new Error(name + ": config() has to come before append()");
-                return load(name, supported, [...configs, snapshot(patch)]);
+                return load(name, [...configs, snapshot(patch)]);
             },
-            append: !["MixedLoad", "PipelineLoad", "WeightedLoad"].includes(name) ? unsupported :
-                patch => load(name, supported, configs, [...appended, snapshot(patch)]),
-            run,
+            append(patch) {
+                if (!["MixedLoad", "PipelineLoad", "WeightedLoad"].includes(name)) {
+                    throw new Error(name + ": append() is unsupported by a step of a single load");
+                }
+                return load(name, configs, [...appended, snapshot(patch)]);
+            },
+            run() {
+                if (id === undefined) {
+                    begin(step);
+                } else {
+                    over(-1);
+                    id = undefined;
+                }
+            },
             start() {
                 if (recording) throw new Error("parallel scenarios are not implemented for replay");
-                // Linear steps block until the engine has actually finished.
-                run();
-                let closed = false;
-                return {
-                    await(timeout, unit) {
-                        if (closed) throw new Error("Load already closed");
-                        if (arguments.length && (!(timeout >= 0) || !unit)) {
-                            throw new TypeError("Expected a timeout and TimeUnit");
-                        }
-                        return true;
-                    },
-                    stop() { return this; }, // a completed load has nothing left to stop
-                    close() { closed = true; }
-                };
+                if (id === undefined) id = begin(start);
+                return this;
+            },
+            await(timeout, unit) {
+                if (arguments.length) return over(millis(timeout, unit));
+                over(-1);
+                return this;
+            },
+            stop() {
+                if (id !== undefined) over(0);
+                return this;
+            },
+            close() {
+                this.stop();
+                used = true;
+                id = undefined;
             }
         });
     }
     for (const name of ["Load", "PreconditionLoad", "CreateLoad", "ReadLoad", "UpdateLoad", "StatLoad",
-        "DeleteLoad", "ListLoad", "NoopLoad", "MixedLoad", "PipelineLoad", "WeightedLoad"]) {
-        globalThis[name] = load(name, true);
-    }
-    for (const name of ["ReadVerifyLoad", "ReadRandomRangeLoad", "ReadVerifyRandomRangeLoad", "UpdateRandomRangeLoad"]) {
-        globalThis[name] = load(name, recording); // only its reader can refuse it
+        "DeleteLoad", "ListLoad", "NoopLoad", "MixedLoad", "PipelineLoad", "WeightedLoad",
+        "ReadVerifyLoad", "ReadRandomRangeLoad", "ReadVerifyRandomRangeLoad", "UpdateRandomRangeLoad"]) {
+        globalThis[name] = load(name);
     }
 
     const environment = Object.assign(Object.create(null), env);
-    Object.assign(globalThis, env);
+    // A variable takes the place of nothing that a script has anyway.
+    for (const name of Object.keys(env)) {
+        if (!(name in globalThis)) globalThis[name] = env[name];
+    }
     const getenv = (key, fallback = null) => environment[key] ?? fallback;
     const runCommand = (argv, options = {}) => {
         if (!Array.isArray(argv)) throw new TypeError("Expected an argument array");
@@ -91,22 +121,40 @@
             const i = Math.max(this.path.lastIndexOf("/"), this.path.lastIndexOf("\\"));
             return i < 0 ? null : new File(this.path.slice(0, i || 1));
         }
-        mkdirs() { exec(encode({mkdir: this.path})); return true; }
+        mkdirs() { return mkdirs(this.path); }
     }
     class InputStreamReader {
-        constructor(text) { this.text = String(text); }
+        constructor(stream) { this.next = stream.next; }
     }
     class BufferedReader {
-        constructor(reader) {
-            this.lines = reader.text.split(/\r\n?|\n/);
-            if (this.lines.at(-1) === "") this.lines.pop();
-            this.index = 0;
-        }
+        constructor(reader) { this.next = reader.next; }
         readLine() {
-            if (!this.lines) throw new Error("Reader closed");
-            return this.lines[this.index++] ?? null;
+            if (!this.next) throw new Error("Reader closed");
+            return this.next() ?? null;
         }
-        close() { this.lines = null; }
+        close() { this.next = null; }
+    }
+    // What a command has written.
+    function stream(text) {
+        const lines = text.split(/\r\n?|\n/);
+        if (lines.at(-1) === "") lines.pop();
+        return { next: () => lines.shift() };
+    }
+    class Process {
+        constructor(id) { this.id = id; }
+        waitFor(timeout, unit) {
+            return arguments.length ? exited(this.id, millis(timeout, unit)) != null : exited(this.id, -1);
+        }
+        exitValue() {
+            const code = exited(this.id, 0);
+            if (code == null) throw new Error("process has not exited");
+            return code;
+        }
+        isAlive() { return exited(this.id, 0) == null; }
+        destroy() { end(this.id, false); }
+        destroyForcibly() { end(this.id, true); return this; }
+        getInputStream() { return { next: () => line(this.id, 0) }; }
+        getErrorStream() { return { next: () => line(this.id, 1) }; }
     }
     class ProcessBuilder {
         constructor(...args) { this.options = {}; this.command(...args); }
@@ -117,11 +165,12 @@
         redirectError(target) { this.options.stderr = target instanceof File ? {to:String(target)} : target; return this; }
         redirectErrorStream(merge) { this.options.merge = Boolean(merge); return this; }
         start() {
+            if (spawn) return new Process(spawn(encode({...this.options, argv: [...this.args].map(String)})));
             const result = runCommand(this.args, this.options);
             return {
                 waitFor: () => result.exitCode,
-                getInputStream: () => result.stdout,
-                getErrorStream: () => result.stderr
+                getInputStream: () => stream(result.stdout),
+                getErrorStream: () => stream(result.stderr)
             };
         }
     }
@@ -142,7 +191,7 @@
     }
     const System = {
         nanoTime,
-        getProperty: key => key === "user.dir" ? home : null,
+        getProperty: key => key === "user.dir" ? directory : null,
         getenv(key) {
             const text = getenv(key);
             return text === null ? null : {
@@ -155,7 +204,7 @@
     const TimeUnit = {};
     for (const [name, ms] of Object.entries({
         NANOSECONDS: 0.000001, MICROSECONDS: 0.001, MILLISECONDS: 1, SECONDS: 1000,
-        MINUTES: 60000, HOURS: 3600000
+        MINUTES: 60000, HOURS: 3600000, DAYS: 86400000
     })) {
         TimeUnit[name] = { toMillis: n => Math.trunc(n * ms), sleep: n => sleep(n * ms) };
     }

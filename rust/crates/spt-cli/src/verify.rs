@@ -56,6 +56,21 @@ pub struct Verify {
     pub slice: Option<String>,
 }
 
+impl Verify {
+    /// The same for the hosts at `kept`, which all have to be there.
+    pub fn only(&self, kept: &[usize]) -> Self {
+        Self {
+            hosts: kept.iter().map(|&i| self.hosts[i].clone()).collect(),
+            preview: Box::default(),
+            minimum: kept.len(),
+            directory: self.directory.clone(),
+            config: self.config.clone(),
+            slice: self.slice.clone(),
+        }
+    }
+}
+
+#[derive(Clone)]
 pub struct Destination {
     pub address: String,
     pub label: String,

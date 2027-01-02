@@ -1182,16 +1182,14 @@ impl<W: Workload<Client: Carrier + by_bucket::Located>> Workload for Splitting<W
     }
 }
 
-/// Do the `work` of a load with this `id`, beside others that already have
-/// `taken` threads. Its plan has the settings for parts.
+/// Do the `work` of a load with this `id`. Its plan has the settings for parts.
 pub(crate) fn run<W: Workload<Client: Carrier + by_bucket::Located>>(
     step: &Arc<Step>,
     work: Arc<W>,
     id: &str,
     identity: Option<Identity>,
     limits: spt_engine::Limits,
-    cancel: &AtomicBool,
-    taken: usize,
+    control: spt_engine::Control,
 ) -> Result<Report, String> {
     let settings = step
         .plan
@@ -1218,7 +1216,7 @@ pub(crate) fn run<W: Workload<Client: Carrier + by_bucket::Located>>(
         shared: shared.clone(),
         fed,
     };
-    let report = spt_engine::run_beside(Arc::new(work), limits, cancel, taken);
+    let report = spt_engine::run(Arc::new(work), limits, control);
     shared.conclude().map_err(|_| UNWRITTEN)?;
     report
 }

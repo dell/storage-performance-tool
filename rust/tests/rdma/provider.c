@@ -77,7 +77,9 @@ static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 static struct region *live;
 static uint32_t next_key = 0x1000;
 static unsigned long registrations, deregistrations;
-static int ready, listening = -1;
+/* How many queues can take transfers. Steps at the same time have their own. */
+static int ready;
+static int listening = -1;
 
 static int transfer(int fd, void *data, size_t n, int out) {
     while (n) {
@@ -196,7 +198,7 @@ int ibv_destroy_cq(void *cq) { return release("cq-free", cq); }
 int ibv_destroy_srq(void *srq) { return release("srq-free", srq); }
 int ibv_destroy_qp(void *qp) {
     pthread_mutex_lock(&lock);
-    ready = 0;
+    ready -= FIELD(uint32_t, qp, 128) == 2;
     pthread_mutex_unlock(&lock);
     return release("qp-free", qp);
 }
@@ -208,7 +210,7 @@ int ibv_modify_qp(void *qp, void *attributes, int mask) {
         if (state == 2) {
             FIELD(uint32_t, qp, 52) = getpid();
             pthread_mutex_lock(&lock);
-            ready = 1;
+            ready++;
             pthread_mutex_unlock(&lock);
         }
         return 0;

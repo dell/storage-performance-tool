@@ -2,14 +2,14 @@
 //! number of connections and its own Operation Custody slab.
 mod affinity;
 
-use spt_core::AccountedState;
+use spt_core::{AccountedState, Signals};
 use spt_lifecycle::{OpHandle, ShardCustodySlab};
 use std::{
     cell::RefCell,
     future::Future,
     rc::Rc,
     sync::{
-        Arc, OnceLock,
+        Arc, LazyLock, OnceLock,
         atomic::{
             AtomicBool, AtomicU64,
             Ordering::{Acquire, Relaxed},
@@ -83,6 +83,12 @@ impl Report {
     /// Whether every operation has ended, as far as it could.
     pub fn is_reconciled(&self) -> bool {
         self.totals.is_losslessly_accounted() && self.totals.unresolved == self.cut
+    }
+
+    /// Whether nothing has gone wrong until the scenario stopped it, so that
+    /// it may have done nothing.
+    pub fn is_cut_short(&self) -> bool {
+        self.stop == Stop::Script && self.totals.failed == 0
     }
 }
 
@@ -679,24 +685,54 @@ async fn shard<W: Workload>(state: Arc<State<W>>, id: usize, start: Instant) -> 
     slab.borrow_mut().finalize_stop()
 }
 
-/// Runs a synchronous control loop outside all worker reactors. No stop request
-/// clears the slab. An expired drain leaves dispatched work explicitly unresolved.
-pub fn run<W: Workload>(
-    work: Arc<W>,
-    limits: Limits,
-    cancel: &AtomicBool,
-) -> Result<Report, String> {
-    run_beside(work, limits, cancel, 0)
+/// How others can end a load, and what it has to know of them.
+#[derive(Clone, Copy)]
+pub struct Control<'a> {
+    /// Ends it as a failure.
+    pub cancel: &'a AtomicBool,
+    /// End it like its time limit.
+    pub signals: &'a Signals,
+    /// How many threads the other loads have on the first processors.
+    pub taken: usize,
 }
 
-/// Like [run] for one of several loads at the same time. The others already
-/// have `taken` threads on the first processors.
-pub fn run_beside<W: Workload>(
+impl<'a> Control<'a> {
+    /// Of a load at the same time as others with `more` threads.
+    pub fn beside(self, more: usize) -> Self {
+        let taken = self.taken + more;
+        Self { taken, ..self }
+    }
+}
+
+impl<'a> From<&'a AtomicBool> for Control<'a> {
+    fn from(cancel: &'a AtomicBool) -> Self {
+        static NOBODY: LazyLock<Signals> = LazyLock::new(Signals::default);
+        Self {
+            cancel,
+            signals: &NOBODY,
+            taken: 0,
+        }
+    }
+}
+
+impl<'a> From<&'a Arc<AtomicBool>> for Control<'a> {
+    fn from(cancel: &'a Arc<AtomicBool>) -> Self {
+        Self::from(&**cancel)
+    }
+}
+
+/// Runs a synchronous control loop outside all worker reactors. No stop request
+/// clears the slab. An expired drain leaves dispatched work explicitly unresolved.
+pub fn run<'a, W: Workload>(
     work: Arc<W>,
     mut limits: Limits,
-    cancel: &AtomicBool,
-    taken: usize,
+    control: impl Into<Control<'a>>,
 ) -> Result<Report, String> {
+    let Control {
+        cancel,
+        signals,
+        taken,
+    } = control.into();
     limits.validate()?;
     let state = Arc::new(State {
         work,
@@ -759,6 +795,7 @@ pub fn run_beside<W: Workload>(
         }
     }
     drop(tx);
+    signals.begin();
     let mut total = CustodyTotals::default();
     let mut done = 0;
     let mut progress = ProgressGuard::default();
@@ -780,6 +817,9 @@ pub fn run_beside<W: Workload>(
         }
         if limits.duration.is_some_and(|d| elapsed >= d) {
             break Stop::Deadline;
+        }
+        if signals.leave().is_some() {
+            break Stop::Script;
         }
         if elapsed >= next_tick {
             if let Some(sample) = state.work.byte_progress() {

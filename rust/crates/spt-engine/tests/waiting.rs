@@ -1,5 +1,5 @@
 //! Sub-loads of a step, whose operations wait for those of another one.
-use spt_engine::{Connection, Failure, Limits, Report, Sample, Stop, Workload, run, run_beside};
+use spt_engine::{Connection, Control, Failure, Limits, Report, Sample, Stop, Workload, run};
 use std::{
     sync::{
         Arc, Mutex,
@@ -195,7 +195,12 @@ fn loads_beside_each_other_take_further_processors() {
             ..limits()
         };
         let load = Arc::new(Load(work));
-        let report = run_beside(load, limits, &AtomicBool::new(false), taken).unwrap();
+        let report = run(
+            load,
+            limits,
+            Control::from(&AtomicBool::new(false)).beside(taken),
+        )
+        .unwrap();
         assert_eq!(report.totals.accepted, 9);
     }
 }

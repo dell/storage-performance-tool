@@ -1,15 +1,19 @@
 //! The controller retains file access and script execution. Only the fixed
 //! set of admitted sessions can receive a private participant configuration.
 use super::{results::Ledger, *};
+use spt_api::Publisher;
 use spt_bin::{
     Resolved,
+    beside::{self, Runner},
     distributed::{DistributedStep, Slices},
 };
 use spt_build_info::EngineBuildInfo;
 use spt_cli::{Run, verify::Verify};
 use spt_cluster::fleet::Fleet;
+use spt_engine::Control;
 use spt_orchestrator::RemoteWorker;
 use spt_results::Host;
+use std::sync::Mutex;
 
 /// Resolve one step for the whole fleet, in launch order.
 fn resolve(
@@ -317,30 +321,31 @@ impl Preflight<'_> {
             });
             ledger.admit(hosts.collect(), build);
         }
-        let mut fleet = Fleet::new(members);
-        let mut spoiled = false;
+        let crew = Crew(Mutex::new(vec![Fleet::new(members)]));
+        let spoiled = AtomicBool::new(false);
         let result = if admitted.len() < options.minimum {
             Err(failure("too few workers admitted".into()))
         } else {
             // The first admitted engine is the Entry Node, including on remote-only runs.
-            let mut execution = Execution {
+            let execution = Execution {
                 rt,
                 scenario,
-                fleet: &mut fleet,
+                crew: &crew,
+                options,
                 build: reference.as_ref().unwrap(),
                 hosts: &hosts,
                 admitted: &admitted,
-                monitor: run.is_none(),
-                spoiled: &mut spoiled,
+                run,
+                spoiled: &spoiled,
             };
             if prepared.len() == resolved.len() && admitted.len() == hosts.len() {
-                execution.phases(run, source, prepared)
+                execution.phases(source, prepared)
             } else {
                 reassign(resolved, &admitted)
-                    .and_then(|steps| execution.phases(run, source, plans(&steps, scenario)?))
+                    .and_then(|steps| execution.phases(source, plans(&steps, scenario)?))
             }
         };
-        let Err(reason) = rt.block_on(fleet.close()) else {
+        let Err(reason) = crew.close(rt) else {
             return result;
         };
         // The planned end of a run is a good result, but not without a worker.
@@ -350,7 +355,7 @@ impl Preflight<'_> {
         };
         // One that was lost in a phase that only tidies up is no reason to
         // doubt the result.
-        if good && !spoiled {
+        if good && !spoiled.load(Relaxed) {
             return Err(failure(reason.into()));
         }
         spt_tui::diagnostic("Worker shutdown could not be confirmed.".to_owned());
@@ -358,95 +363,175 @@ impl Preflight<'_> {
     }
 }
 
+/// The workers that have nothing to do now. Each fleet has one on every host,
+/// and works on one step at a time.
+struct Crew(Mutex<Vec<Fleet<RemoteWorker>>>);
+
+impl Crew {
+    fn take(&self) -> Option<Fleet<RemoteWorker>> {
+        self.0.lock().unwrap().pop()
+    }
+
+    fn put(&self, fleet: Fleet<RemoteWorker>) {
+        self.0.lock().unwrap().push(fleet);
+    }
+
+    /// Whether a worker did not come to the end of a step.
+    fn has_lost(&self) -> bool {
+        self.0.lock().unwrap().iter().any(Fleet::has_lost)
+    }
+
+    fn close(self, rt: &tokio::runtime::Handle) -> Result<(), &'static str> {
+        let fleets = self.0.into_inner().unwrap().into_iter();
+        let ends = fleets.map(|fleet| rt.block_on(fleet.close()));
+        ends.fold(Ok(()), Result::and)
+    }
+}
+
 struct Execution<'a> {
     rt: &'a tokio::runtime::Handle,
-    monitor: bool,
     scenario: &'a Scenario,
-    fleet: &'a mut Fleet<RemoteWorker>,
+    crew: &'a Crew,
+    options: &'a Verify,
     build: &'a EngineBuildInfo,
     hosts: &'a [&'a str],
     admitted: &'a [usize],
+    run: Option<&'a Run>,
     /// A phase that may fail has lost a worker.
-    spoiled: &'a mut bool,
+    spoiled: &'a AtomicBool,
+}
+
+/// The steps of a script.
+impl Runner for Execution<'_> {
+    type Step = Resolved;
+
+    fn check(&self, load: &spt_js::Load) -> Result<Resolved, StepError> {
+        let step = resolve(
+            self.scenario,
+            self.run,
+            self.hosts,
+            &load.class,
+            &load.config,
+            &load.appended,
+        )?;
+        let step = admitted(&step, self.admitted)?;
+        DistributedStep::validate(&step, &self.scenario.home)?;
+        Ok(step)
+    }
+
+    fn id(step: &Resolved) -> &str {
+        let id = &step.config.values()["load"]["step"]["id"];
+        id.as_str().unwrap_or_default()
+    }
+
+    fn threads(step: &Resolved) -> usize {
+        DistributedStep::threads(step)
+    }
+
+    fn run(&self, step: Resolved, control: Control, publish: &Publisher) -> Result<(), StepError> {
+        let plan = DistributedStep::validate(&step, &self.scenario.home)?;
+        self.execute(plan, control, publish)
+            .map_err(StepError::Execution)
+    }
 }
 
 impl Execution<'_> {
-    fn execute(&mut self, plan: DistributedStep<'_>) -> Result<(), String> {
-        let cancel = &self.scenario.cancel;
-        let (inputs, mut collection) = plan.prepare(self.build, cancel)?;
-        if self.monitor {
-            collection.include_entry(&inputs[0])?;
+    /// Workers for another step at the same time.
+    fn recruit(&self) -> Result<Fleet<RemoteWorker>, String> {
+        let options = self.options.only(self.admitted);
+        let launch = controller::launch(&options, &self.scenario.cancel);
+        let stopped = || self.scenario.cancel.load(Relaxed);
+        let workers = self.rt.block_on(launch);
+        let workers = workers.map_err(|(_, reason)| match stopped() {
+            true => spt_bin::CANCELLED.to_owned(),
+            false => reason,
+        })?;
+        let mut problem = None;
+        let mut members = Vec::with_capacity(workers.len());
+        for (worker, host) in workers.into_iter().zip(&options.hosts) {
+            match worker {
+                Ok(worker) => {
+                    if worker.build != *self.build {
+                        problem = Some("the workers on a host have different builds".to_owned());
+                    }
+                    members.push(worker.member);
+                }
+                Err(reason) => {
+                    problem = Some(format!("Worker {} unavailable: {reason}", host.label));
+                }
+            }
         }
-        let execution = self.rt.block_on(collection.observe(
-            self.fleet,
-            inputs,
-            cancel.clone(),
-            &self.scenario.publish,
-        ))?;
-        collection.finish(
-            execution.receipts,
-            execution.started,
-            &self.scenario.publish,
-            cancel,
-        )
+        let fleet = Fleet::new(members);
+        let Some(problem) = problem else {
+            return Ok(fleet);
+        };
+        let _ = self.rt.block_on(fleet.close());
+        Err(match stopped() {
+            true => spt_bin::CANCELLED.to_owned(),
+            false => format!("no workers for another step at the same time. {problem}"),
+        })
     }
 
-    fn phases(
-        &mut self,
-        run: Option<&Run>,
-        source: Option<&str>,
-        prepared: Vec<DistributedStep<'_>>,
-    ) -> Outcome {
-        let scenario = self.scenario;
-        if let Some(source) = source {
-            let redacted;
-            let config = if scenario.trusted {
-                scenario.base.values()
-            } else {
-                redacted = scenario.base.redacted();
-                &redacted
-            };
-            return spt_js::execute(
-                source,
-                config,
-                &scenario.home,
-                scenario.trusted,
-                scenario.cancel.clone(),
-                |load| {
-                    let step = resolve(
-                        scenario,
-                        run,
-                        self.hosts,
-                        &load.class,
-                        &load.config,
-                        &load.appended,
-                    );
-                    let told = |e| spt_bin::to_script(e, &scenario.cancel);
-                    let step = admitted(&step.map_err(told)?, self.admitted)?;
-                    let plan = DistributedStep::validate(&step, &scenario.home);
-                    let result = self.execute(plan.map_err(told)?);
-                    result.map_err(|e| told(StepError::Execution(e)))
-                },
-            )
-            .map_err(|e| failure(script_error(e)));
+    fn execute(
+        &self,
+        plan: DistributedStep<'_>,
+        control: Control,
+        publish: &Publisher,
+    ) -> Result<(), String> {
+        // A step that gets no workers leaves no directory.
+        let mut fleet = match self.crew.take() {
+            Some(fleet) => fleet,
+            None => self.recruit()?,
+        };
+        let result = self.execute_on(&mut fleet, plan, control, publish);
+        self.crew.put(fleet);
+        result
+    }
+
+    fn execute_on(
+        &self,
+        fleet: &mut Fleet<RemoteWorker>,
+        plan: DistributedStep<'_>,
+        control: Control,
+        publish: &Publisher,
+    ) -> Result<(), String> {
+        let cancel = &self.scenario.cancel;
+        let (inputs, mut collection) = plan.prepare(self.build, control)?;
+        if self.run.is_none() {
+            collection.include_entry(&inputs[0])?;
         }
-        let Some(run) = run else {
-            let mut plans = prepared.into_iter();
-            return plans.try_for_each(|plan| self.execute(plan).map_err(failure));
+        let observed = collection.observe(fleet, inputs, cancel.clone(), control.signals, publish);
+        let execution = self.rt.block_on(observed)?;
+        collection.finish(execution.receipts, execution.started, publish, cancel)
+    }
+
+    fn phases(&self, source: Option<&str>, prepared: Vec<DistributedStep<'_>>) -> Outcome {
+        let scenario = self.scenario;
+        let execute = |plan: DistributedStep<'_>| {
+            let control = Control::from(&scenario.cancel);
+            self.execute(plan, control, &scenario.publish)
+                .map_err(failure)
+        };
+        if let Some(source) = source {
+            return beside::script(scenario, self, source).map_err(|e| failure(script_error(e)));
+        }
+        let Some(run) = self.run else {
+            return prepared.into_iter().try_for_each(execute);
         };
         let mut plans: Vec<_> = prepared.into_iter().map(Some).collect();
         phases::run(run, &scenario.cancel, |i, settings| {
             let Some(settings) = settings else {
-                let plan = plans[i].take().expect("a phase is executed once");
-                let result = self.execute(plan);
-                *self.spoiled |= self.fleet.has_lost() && run.steps[i].best_effort;
-                return result.map_err(failure);
+                let result = execute(plans[i].take().expect("a phase is executed once"));
+                if self.crew.has_lost() && run.steps[i].best_effort {
+                    self.spoiled.store(true, Relaxed);
+                }
+                return result;
             };
             let phase = &run.steps[i];
             let overlay = std::slice::from_ref(&settings);
             let step = resolve(
                 scenario,
-                Some(run),
+                self.run,
                 self.hosts,
                 &phase.class,
                 overlay,
@@ -454,8 +539,7 @@ impl Execution<'_> {
             );
             let step = step.map_err(step_error)?;
             let step = admitted(&step, self.admitted).map_err(|e| argument(e.into()))?;
-            let plan = DistributedStep::validate(&step, &scenario.home).map_err(step_error)?;
-            self.execute(plan).map_err(failure)
+            execute(DistributedStep::validate(&step, &scenario.home).map_err(step_error)?)
         })
     }
 }

@@ -1,10 +1,12 @@
 //! Steps that measure each of several buckets too. Every operation is recorded
 //! twice then, and all others do nothing for it.
 use super::{Step, record};
-use spt_engine::{ByteProgress, Connection, Failure, Limits, Report, Sample, Stop, Workload};
+use spt_engine::{
+    ByteProgress, Connection, Control, Failure, Limits, Report, Sample, Stop, Workload,
+};
 use std::sync::{
     Arc,
-    atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed},
+    atomic::{AtomicUsize, Ordering::Relaxed},
 };
 
 /// A lane that knows its object.
@@ -123,21 +125,20 @@ impl<W: Workload<Client: Located>> Workload for Sorting<W> {
     }
 }
 
-/// Do the `work` of `step`, beside loads that already have `taken` threads.
+/// Do the `work` of `step`.
 pub(crate) fn run<W: Workload<Client: Located>>(
     step: &Arc<Step>,
     work: Arc<W>,
     limits: Limits,
-    cancel: &AtomicBool,
-    taken: usize,
+    control: Control,
 ) -> Result<Report, String> {
     if step.metrics.buckets().is_none() {
-        return spt_engine::run_beside(work, limits, cancel, taken);
+        return spt_engine::run(work, limits, control);
     }
     let work = Sorting {
         work,
         step: step.clone(),
         last: (0..limits.shards).map(|_| Last::default()).collect(),
     };
-    spt_engine::run_beside(Arc::new(work), limits, cancel, taken)
+    spt_engine::run(Arc::new(work), limits, control)
 }

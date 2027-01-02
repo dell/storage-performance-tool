@@ -9,6 +9,7 @@ use spt_cluster::{
     session::{Artifact, Finished, Prepared, Progress, SETUP_LIMIT, StepInput},
 };
 use spt_core::{OpType, StepKind};
+use spt_engine::Control;
 use spt_integrity::tables::{FAILURES, PERFORMANCE};
 use std::{
     fs::File,
@@ -29,6 +30,8 @@ pub struct Participant {
     /// Whether the controller wants the finished objects of each load.
     outputs: Vec<bool>,
     progress: Progress,
+    /// Of the steps at the same time, on the first processors.
+    taken: usize,
 }
 
 const STOPPED: &str = "the worker was stopped";
@@ -56,7 +59,7 @@ fn resolve(input: StepInput, stop: &AtomicBool, workspace: &Path) -> Result<Part
     if stopped() {
         return Err(STOPPED.into());
     }
-    let (kind, idle) = (input.kind, input.idle());
+    let (kind, idle, taken) = (input.kind, input.idle(), input.taken);
     if !kind.allows(input.loads.len()) {
         return Err(INVALID.into());
     }
@@ -127,6 +130,7 @@ fn resolve(input: StepInput, stop: &AtomicBool, workspace: &Path) -> Result<Part
         root,
         outputs,
         progress: Progress::default(),
+        taken,
     })
 }
 
@@ -186,6 +190,7 @@ impl Participant {
             root,
             outputs,
             progress,
+            taken,
         } = self;
         let Some(step) = step else {
             let mut finished = Finished::new(true);
@@ -225,6 +230,12 @@ impl Participant {
             copy.transpose()
         });
         let mut deletes = None;
+        let told = progress.clone();
+        let control = Control {
+            cancel: stop,
+            signals: told.signals(),
+            taken,
+        };
         let share = Share {
             statistics: &mut statistics,
             buckets: &mut buckets,
@@ -233,7 +244,7 @@ impl Participant {
             deletes: &mut deletes,
             withheld,
         };
-        let outcome = step.execute_share(stop, &publish, Some(share));
+        let outcome = step.execute_share(control, &publish, Some(share));
         let success = outcome.is_ok();
         // Only expose known local diagnoses. Storage errors and peer text
         // may contain private data and must never be copied verbatim.

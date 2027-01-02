@@ -36,7 +36,7 @@ pub fn record(
     variables: &BTreeMap<String, String>,
     home: &str,
 ) -> Result<Vec<Event>, String> {
-    let (context, budget) = runtime(source, Arc::default(), SCRIPT_TIME, Duration::MAX)?;
+    let (context, budget) = runtime(source, Arc::default(), SCRIPT_TIME, false)?;
     let log = Rc::new(Log::default());
     let result = context.with(|ctx| {
         install(&ctx, &log, variables, home)
@@ -78,10 +78,6 @@ impl Log {
     fn command(&self, json: &str) -> Result<(), &'static str> {
         let given: helpers::Command =
             serde_json::from_str(json).map_err(|_| "invalid scenario command or options")?;
-        // The helpers make the directories that a replay needs.
-        if given.mkdir.is_some() {
-            return Ok(());
-        }
         let text = |path: std::path::PathBuf| path.to_string_lossy().into_owned();
         let output = given.stdout.and_then(|target| match target {
             Redirect::Inherit => None,
@@ -109,6 +105,9 @@ fn install<'js>(
     let host = Object::new(ctx.clone())?;
     host.set("recording", true)?;
     host.set("home", home)?;
+    host.set("directory", home)?;
+    // A replay makes the directories that it needs.
+    host.set("mkdirs", Function::new(ctx.clone(), |_: String| true)?)?;
     let environment = Object::new(ctx.clone())?;
     for (name, value) in variables {
         environment.set(name.as_str(), value.as_str())?;

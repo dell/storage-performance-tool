@@ -6,7 +6,7 @@ use crate::driver::{
     ranges::Ranged,
     stages::{Stage, Staged, Weights},
 };
-use spt_engine::{Limits, Report};
+use spt_engine::{Control, Limits, Report};
 use spt_metrics::native::{Rows, StepMetrics};
 use std::{collections::HashSet, path::Path, thread, time::Duration};
 
@@ -78,8 +78,7 @@ impl Load {
         self.step.plan.stage.as_ref().expect("one of several loads")
     }
 
-    /// The other loads have `taken` threads on the first processors.
-    fn run(&self, taken: usize) -> Result<Report, String> {
+    fn run(&self, control: Control) -> Result<Report, String> {
         let step = self.step.clone();
         let result = match step.paths.clone() {
             _ if step.plan.items.is_empty() => {
@@ -93,10 +92,10 @@ impl Load {
                     shards: self.limits.shards,
                     evidence: None,
                 };
-                self.engage(Arc::new(work), taken)
+                self.engage(Arc::new(work), control)
             }
-            None if step.selects() => self.engage(Arc::new(Selecting(step)), taken),
-            None => self.engage(step, taken),
+            None if step.selects() => self.engage(Arc::new(Selecting(step)), control),
+            None => self.engage(step, control),
         };
         result.map(|mut report| {
             report.stop = self.stage().reason(report.stop);
@@ -104,22 +103,25 @@ impl Load {
         })
     }
 
-    fn engage<W>(&self, work: Arc<W>, taken: usize) -> Result<Report, String>
+    fn engage<W>(&self, work: Arc<W>, control: Control) -> Result<Report, String>
     where
         W: Workload<Client: Carrier + Located>,
     {
-        let (limits, stop) = (self.limits, self.stage().stop());
+        let limits = self.limits;
+        // The step tells all its loads if the run is cancelled.
+        let cancel = self.stage().stop();
+        let control = Control { cancel, ..control };
         let plan = self.step.plan.clone();
         if plan.split.is_some() {
-            return split::run(&self.step, work, &self.id, None, limits, stop, taken);
+            return split::run(&self.step, work, &self.id, None, limits, control);
         }
         if plan.ranges.is_some() {
             let work = Arc::new(Ranged(work, plan.clone()));
             let work = Arc::new(Staged(work, plan));
-            return by_bucket::run(&self.step, work, limits, stop, taken);
+            return by_bucket::run(&self.step, work, limits, control);
         }
         let work = Arc::new(Staged(work, plan));
-        by_bucket::run(&self.step, work, limits, stop, taken)
+        by_bucket::run(&self.step, work, limits, control)
     }
 }
 
@@ -145,7 +147,7 @@ impl Loads<'_> {
     }
 
     /// Run the load at `i`, which tells the others when it stops.
-    fn run_one(&self, i: usize, taken: usize) -> Result<Report, String> {
+    fn run_one(&self, i: usize, control: Control) -> Result<Report, String> {
         /// Nothing may wait for a load that has ended, however it did.
         struct End<'a>(&'a Loads<'a>, usize);
         impl Drop for End<'_> {
@@ -158,7 +160,7 @@ impl Loads<'_> {
             }
         }
         let _end = End(self, i);
-        let result = self.all[i].run(taken);
+        let result = self.all[i].run(control);
         // Without it, the step cannot succeed any more.
         if !matches!(&result, Ok(report) if report.error.is_none()) {
             self.stop_all();
@@ -169,21 +171,21 @@ impl Loads<'_> {
     /// Run all of them until the last one has ended.
     fn run(
         &self,
-        cancel: &AtomicBool,
+        control: Control,
         mut observe: impl FnMut(Rows<'_>),
     ) -> Vec<Result<Report, String>> {
         thread::scope(|scope| {
             let mut taken = 0;
             let mut runs = Vec::with_capacity(self.all.len());
             for (i, load) in self.all.iter().enumerate() {
-                let before = taken;
-                runs.push(scope.spawn(move || self.run_one(i, before)));
+                let control = control.beside(taken);
+                runs.push(scope.spawn(move || self.run_one(i, control)));
                 taken += load.limits.shards;
             }
             let mut failure = None;
             let mut observed = Instant::now();
             while !runs.iter().all(|run| run.is_finished()) {
-                if cancel.load(Relaxed) {
+                if control.cancel.load(Relaxed) {
                     self.stop_all();
                 }
                 for (load, run) in self.all.iter().zip(&runs) {
@@ -220,8 +222,9 @@ impl Loads<'_> {
 pub(super) fn worst(stops: impl Iterator<Item = Stop>) -> Stop {
     stops
         .max_by_key(|stop| match stop {
-            Stop::Error => 6,
-            Stop::Cancelled => 5,
+            Stop::Error => 7,
+            Stop::Cancelled => 6,
+            Stop::Script => 5,
             Stop::Deadline => 4,
             Stop::FailureLimit => 3,
             Stop::NoByteProgress => 2,
@@ -300,10 +303,11 @@ impl PreparedStep {
         self,
         dir: &Path,
         beside: &[(String, PathBuf)],
-        cancel: &AtomicBool,
+        control: Control,
         publish: &Publisher,
         mut share: Option<Share<'_>>,
     ) -> Result<(), String> {
+        let cancel = control.cancel;
         let Self {
             id,
             kind,
@@ -410,7 +414,7 @@ impl PreparedStep {
             }
             None => publish(rows.json()),
         };
-        let reports: Result<Vec<_>, _> = loads.run(cancel, observe).into_iter().collect();
+        let reports: Result<Vec<_>, _> = loads.run(control, observe).into_iter().collect();
         let mut reports = reports?;
         // The measured time ends before the devices are released.
         loads.rows().finish();
@@ -471,7 +475,7 @@ impl PreparedStep {
             reconciled,
             succeeded: total.totals.accepted,
             failed: total.totals.failed,
-            nothing: false,
+            nothing: total.is_cut_short(),
             error: total.error,
         };
         if verdict.stalled {

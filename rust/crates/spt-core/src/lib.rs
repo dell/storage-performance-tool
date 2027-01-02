@@ -3,9 +3,11 @@
 pub mod buckets;
 pub mod range;
 pub mod redaction;
+mod signals;
 mod stop;
 pub mod versions;
 mod worker_file;
+pub use signals::{Leave, Signals};
 pub use stop::Stop;
 pub use worker_file::WorkerFile;
 

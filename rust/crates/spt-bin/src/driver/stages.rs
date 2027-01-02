@@ -622,8 +622,9 @@ impl Stage {
             Stop::Cancelled if self.own().told.get().is_some() => {}
             // Without it, the step cannot succeed any more.
             Stop::Cancelled | Stop::Error => self.stop_all(),
-            // All loads have the same time, and a step without progress fails.
-            Stop::Deadline | Stop::NoByteProgress => {
+            // All loads have the same time and the same scenario, and a step
+            // without progress fails.
+            Stop::Deadline | Stop::Script | Stop::NoByteProgress => {
                 self.signals.over.store(true, Release);
                 tell_others();
             }

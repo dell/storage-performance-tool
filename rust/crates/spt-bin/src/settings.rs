@@ -59,6 +59,9 @@ pub fn is_limited(v: &Value) -> bool {
         || (byte_limit(v).is_ok_and(|limit| limit > 0) && reads())
 }
 
+/// How many threads a load has if nobody says so, unless its host has fewer.
+pub const DEFAULT_SHARDS: usize = 4;
+
 pub fn limits(v: &Value) -> Result<Limits, String> {
     let op = &v["load"]["op"];
     let step = &v["load"]["step"];
@@ -71,7 +74,7 @@ pub fn limits(v: &Value) -> Result<Limits, String> {
     let shards = if threads == 0 {
         std::thread::available_parallelism()
             .map_or(1, usize::from)
-            .min(4)
+            .min(DEFAULT_SHARDS)
     } else {
         threads
     };

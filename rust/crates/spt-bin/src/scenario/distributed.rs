@@ -20,10 +20,10 @@ use spt_cluster::{
     fleet::{BUCKETS, Evidence, Observer, REJECTED},
     session::{Artifact, LoadInput, StepInput},
 };
-use spt_core::WorkerFile;
+use spt_core::{Signals, WorkerFile};
 use spt_integrity::{Completion, publish};
 use spt_metrics::native::{BucketSource, Contribution, FleetRow, FleetRows, StepMetrics};
-use std::{fs, io, path::Path, time::Duration};
+use std::{collections::HashSet, fs, io, path::Path, time::Duration};
 use uploads::Uploads;
 
 pub struct DistributedStep<'a> {
@@ -287,6 +287,7 @@ impl<'a> DistributedStep<'a> {
             inputs.push(StepInput {
                 kind,
                 loads: given.collect(),
+                taken: 0,
             });
         }
         let mut timeout = None;
@@ -320,11 +321,22 @@ impl<'a> DistributedStep<'a> {
         })
     }
 
-    pub fn prepare(
+    /// How many threads it has on each host, as far as the controller knows.
+    pub fn threads(step: &Resolved) -> usize {
+        let threads = |load: &Config| {
+            let threads = load.values()["storage"]["driver"]["threads"].as_u64();
+            let threads = threads.filter(|n| *n > 0);
+            threads.map_or(settings::DEFAULT_SHARDS, |n| n as usize)
+        };
+        step.each().iter().map(threads).sum()
+    }
+
+    pub fn prepare<'c>(
         self,
         build: &EngineBuildInfo,
-        cancel: &AtomicBool,
+        control: impl Into<Control<'c>>,
     ) -> Result<(Vec<StepInput>, Collection), String> {
+        let Control { cancel, taken, .. } = control.into();
         if build.schema_version != 2 || build.status() != spt_build_info::RecordStatus::Complete {
             return Err("incomplete worker build identity".into());
         }
@@ -404,6 +416,7 @@ impl<'a> DistributedStep<'a> {
                 }
             }
         }
+        inputs.iter_mut().for_each(|input| input.taken = taken);
         let names = slices.participants().iter().zip(&inputs);
         let slots = names.map(|(name, input)| (name.clone(), input.idle()));
         let slots = slots.collect();
@@ -560,17 +573,21 @@ impl Collection {
         fleet: &mut spt_cluster::fleet::Fleet<S>,
         inputs: Vec<StepInput>,
         cancel: Arc<AtomicBool>,
+        signals: &Signals,
         publish: &Publisher,
     ) -> Result<spt_cluster::fleet::Execution, String> {
         let nodes: Vec<_> = self.slots.iter().map(|(name, _)| name.clone()).collect();
         let mut metrics = self.metrics.start().with_node_id(&nodes[0]);
         const SHOWN: Duration = Duration::from_millis(500);
+        /// The scenario can wait for the start of the step.
+        const TICK: Duration = Duration::from_millis(20);
         // It has to notice sooner that a delete step cannot succeed.
         let period = match &self.deletes {
             Some(_) => Duration::from_millis(100),
             None => SHOWN,
         };
         let mut shown = Instant::now();
+        let mut looked = Instant::now();
         let mut told = None;
         let observer = match &self.deletes {
             Some(deletes) => Observer::hearing(inputs.len(), deletes.ear()),
@@ -603,8 +620,16 @@ impl Collection {
                         Err(reason) => Err(reason.into()),
                     };
                 },
-                _ = tokio::time::sleep(period) => {
+                _ = tokio::time::sleep(TICK) => {
                     let Some(started) = observer.started() else { continue };
+                    signals.begin();
+                    if signals.leave().is_some() {
+                        observer.leave();
+                    }
+                    if looked.elapsed() < period {
+                        continue;
+                    }
+                    looked = Instant::now();
                     told.get_or_insert_with(|| self.tell(&observer));
                     let details = observer.details();
                     if let Some(deletes) = &self.deletes
@@ -775,6 +800,7 @@ impl Collection {
         let mut removed = Vec::with_capacity(slots.len());
         let mut failed = false;
         let mut inputs = Vec::with_capacity(slots.len());
+        let mut stops = HashSet::new();
         let mut all = Sum::default();
         let mut each: Vec<_> = self.loads.iter().map(|_| Sum::default()).collect();
         let mut complete = true;
@@ -861,6 +887,7 @@ impl Collection {
             let loads = receipt.custody["loads"].as_array().into_iter().flatten();
             let loads = each.iter_mut().zip(receipt.loads.iter().zip(loads));
             let sums = loads.map(|(sum, (counts, custody))| sum.include(counts, custody));
+            stops.extend(receipt.custody["stop"].as_str().map(str::to_owned));
             let whole = all.include(&receipt.counts, &receipt.custody);
             if let Err(reason) = sums.chain([whole]).collect::<Result<(), _>>() {
                 return Ok(Err(reason.into()));
@@ -919,7 +946,13 @@ impl Collection {
         };
         let totals = &all.counts;
         let whole = complete && all.end.reconciled && !stopped && !stalled && !gap;
-        let mut ok = whole && (totals.accepted > 0 || all.cause.is_none());
+        // A worker can also have come to its end before that.
+        let cut_short = stops.contains(Stop::Script.name());
+        if cut_short {
+            artifacts::note(dir, id, &[("INFO", artifacts::CUT_SHORT.into())])?;
+        }
+        let nothing = all.cause.is_none() || (cut_short && totals.failed == 0);
+        let mut ok = whole && (totals.accepted > 0 || nothing);
         let mut row = metrics.json();
         if complete {
             let mut custody = all.json();

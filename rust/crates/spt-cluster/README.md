@@ -102,7 +102,7 @@ shards. Only an explicit step handler can accept work.
 3. Start `Worker::serve` and call `Controller::open`. The worker enforces
    TLS 1.3 with HTTP/2 and a per-launch bearer credential on every RPC.
    The client uses rustls defaults with the pinned launch certificate.
-   Both ends check protocol version 15 and complete, consistent native
+   Both ends check protocol version 17 and complete, consistent native
    schema 2 build records. The launcher must check binary SHA-256
    separately. A matching build record alone cannot establish file identity.
 4. Send heartbeats well within the lease returned by `Controller::lease`.
@@ -179,6 +179,8 @@ and runs separately from the watchdogs. Step numbers start at one.
    evidence, call `Controller::halt` and keep polling until it finishes.
    Fetch the files and release the step before preparing the next one.
    A phase alone does not establish terminal custody.
+   If the script of the controller stops the step, `Controller::enough` with
+   `scenario` ends it as at a limit of its own instead, which is no failure.
    Cancellation, pipe loss and expiry stop the whole session. The
    handler waits for preparation or execution to drain. It checks
    cancellation between inventory rows while indexing the received file.
@@ -275,6 +277,12 @@ again and checks idle members before sending any start. A rejected vote,
 timeout or cancellation stops new preparation commands. The coordinator
 allows each pending request to finish within its RPC timeout, then closes
 every session. Failure to confirm shutdown is an error.
+
+One fleet runs one step at a time. For a step that starts while others run, the
+controller takes a fleet of the same hosts that has become idle, or launches
+another one. `StepInput::taken` tells its workers how many
+threads the others have, so that theirs go to the next processors.
+
 The aggregate start timestamp is captured after the final vote, just
 before the concurrent Start commands. Inventory transfer and bucket
 checks are outside the reported execution interval. Losing a participant after the final

@@ -17,7 +17,7 @@ spt-core = { path = "../spt-core" }
 tempfile = "3"
 
 [target.'cfg(unix)'.dependencies]
-rustix = { version = "1", features = ["fs"] }
+rustix = { version = "1", features = ["fs", "process"] }
 
 [lints]
 workspace = true

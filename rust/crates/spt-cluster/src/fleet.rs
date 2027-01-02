@@ -58,6 +58,7 @@ pub struct Observer {
     /// Whether a participant was asked to change anything, and what it said.
     adjusted: Vec<(AtomicBool, OnceLock<Vec<u8>>)>,
     enough: AtomicBool,
+    left: AtomicBool,
     withheld: AtomicBool,
 }
 
@@ -83,6 +84,7 @@ impl Observer {
             setups: (0..participants).map(|_| OnceLock::new()).collect(),
             adjusted: (0..participants).map(|_| Default::default()).collect(),
             enough: AtomicBool::new(false),
+            left: AtomicBool::new(false),
             withheld: AtomicBool::new(false),
         })
     }
@@ -121,6 +123,11 @@ impl Observer {
     /// End the step on all participants as its own limit would.
     pub fn end(&self) {
         self.enough.store(true, Ordering::Release);
+    }
+
+    /// The same, and say that the scenario wants it.
+    pub fn leave(&self) {
+        self.left.store(true, Ordering::Release);
     }
 
     /// Whether no participant worked, since one of them missed something.
@@ -780,14 +787,16 @@ impl Run<'_> {
             control.start(step).await?;
         }
         let mut deadline = None;
-        let mut enough = false;
+        let Observer { enough, left, .. } = self.observer;
+        let mut wishes = vec![(left, true), (enough, false)];
         let success = loop {
             if deadline.is_none() && self.is_over() {
                 control.halt(step).await?;
                 deadline = Some(Instant::now() + self.budget);
-            } else if !enough && self.observer.enough.load(Ordering::Acquire) {
-                control.enough(step).await?;
-                enough = true;
+            } else if let Some(i) =
+                (wishes.iter()).position(|(wish, _)| wish.load(Ordering::Acquire))
+            {
+                control.enough(step, wishes.remove(i).1).await?;
             }
             if deadline.is_some_and(|end| Instant::now() >= end) {
                 return Err("worker step drain timed out");

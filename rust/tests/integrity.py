@@ -242,7 +242,7 @@ class Server(ThreadingHTTPServer):
 
 
 class Run:
-    """One spt process, the objects it left and its files. Its arguments have PORT for that of the server."""
+    """One spt process, the objects it left and its files. Its arguments and environment have PORT for that of the server."""
 
     service, driver = Server, "s3"
 
@@ -273,7 +273,8 @@ class Run:
                 restore_signals=act is None,
                 env={"HOME": str(work), "PATH": os.defpath, "S3_ACCESS_KEY": "fixture",
                      "S3_SECRET_KEY": SECRET, "HOSTNAME": "fixture-node",
-                     **({"SPT_S3_DRIVER": "aws"} if self.driver == "s3-aws" else {}), **(env or {})})
+                     **({"SPT_S3_DRIVER": "aws"} if self.driver == "s3-aws" else {}),
+                     **{name: text.replace("PORT", str(port)) for name, text in (env or {}).items()}})
             try:
                 if stop:
                     while not stop(server):

@@ -171,7 +171,7 @@ fn check(run: &spt_cli::Run, base: &Config, script: &str, bucket: &str) -> Resul
     let commands = events
         .iter()
         .any(|event| matches!(event, Event::Command(_)));
-    if cfg!(not(unix)) && (commands || script.contains(".mkdirs();")) {
+    if cfg!(not(unix)) && commands {
         return Err("it prepares item files, which needs Linux or macOS".into());
     }
     let scenario = Scenario {

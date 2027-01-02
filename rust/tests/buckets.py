@@ -257,7 +257,7 @@ def an_expression_has_to_name_a_bucket(run, work):
             assert r.code == (0 if more or there else 2) and set(r.spread()) <= buckets, (r.output, r.objects)
             assert bool(r.objects) == (not r.code) and all(path.split("/")[2] == "archive" for path in r.objects), r.objects
     # As in v5, each step has its own.
-    script.write_text('CreateLoad.run(); CreateLoad.run();')
+    script.write_text('CreateLoad.config({}).run(); CreateLoad.config({}).run();')
     r = run([arg for arg in engine("create", 5, f"--run-scenario={script}") if "path" not in arg and "step-id" not in arg], mode=Has())
     assert r.code == 0 and sorted(r.spread().values()) == [5, 5], (r.output, r.spread())
     # The loads of a step share it.

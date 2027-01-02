@@ -40,7 +40,7 @@ mod native {
         Ok(path)
     }
 
-    fn walk(home: &Path, path: &Path, create: bool) -> Result<File, Errno> {
+    fn walk(home: &Path, path: &Path) -> Result<File, Errno> {
         let flags = OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::NOFOLLOW;
         // Keep the scenario home lazy. Reject invalid load overlays without
         // leaving an empty output tree. Only trusted helpers reach this code.
@@ -49,12 +49,6 @@ mod native {
         }
         let mut dir = fs::open(home, flags, Mode::empty())?;
         for name in path.iter() {
-            if create
-                && let Err(err) = fs::mkdirat(&dir, name, Mode::RWXU)
-                && err != Errno::EXIST
-            {
-                return Err(err);
-            }
             dir = fs::openat(&dir, name, flags, Mode::empty())?;
         }
         Ok(dir.into())
@@ -64,7 +58,7 @@ mod native {
     fn place<'a>(home: &Path, path: &'a Path) -> Result<(File, &'a OsStr), String> {
         let path = relative(home, path)?;
         let (parent, name) = path.parent().zip(path.file_name()).ok_or(DENIED)?;
-        let dir = walk(home, parent, false);
+        let dir = walk(home, parent);
         Ok((dir.map_err(|e| denied(path, e))?, name))
     }
 
@@ -72,13 +66,10 @@ mod native {
         format!("{DENIED}: {}: {error}", path.display())
     }
 
-    pub(in super::super) fn directory(
-        home: &Path,
-        path: &Path,
-        create: bool,
-    ) -> Result<(), String> {
-        let made = walk(home, relative(home, path)?, create);
-        made.map(drop).map_err(|e| denied(path, e))
+    /// Whether there is such a directory.
+    pub(in super::super) fn directory(home: &Path, path: &Path) -> Result<(), String> {
+        let found = walk(home, relative(home, path)?);
+        found.map(drop).map_err(|e| denied(path, e))
     }
 
     /// Returns whether it was there.
@@ -144,7 +135,7 @@ mod refused {
 
     const UNSUPPORTED: &str = "local scenario file helpers require Unix";
 
-    pub(in super::super) fn directory(_: &Path, _: &Path, _: bool) -> Result<(), String> {
+    pub(in super::super) fn directory(_: &Path, _: &Path) -> Result<(), String> {
         Err(UNSUPPORTED.into())
     }
 

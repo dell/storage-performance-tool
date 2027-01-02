@@ -287,3 +287,15 @@ service of this host, and compares what they ask of it, the columns of the table
 counts. The [guide](../../README.md#measure-tables-in-s3-tables) lists the differences. The
 table of v5 has one file whatever was written, which the comparison expects.
 [iceberg.py](../iceberg.py) has PyIceberg read the tables of the native binary.
+
+## Scripts
+
+```sh
+python3 -B rust/tests/differential/language.py rust/target/debug/spt
+```
+
+[language.py](language.py) runs the same scripts with both engines. Their steps run at the same
+time, one after the other, until the script or its end stops them, or beside a program. A script
+checks what each call returns. Both have to leave the same files with the same rows, apart from
+numbers that only time decides. The [guide](../../README.md#run-steps-at-the-same-time) lists
+the differences.

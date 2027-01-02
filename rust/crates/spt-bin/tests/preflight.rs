@@ -208,7 +208,8 @@ fn generated_names_must_fit_the_storage_and_the_items_file() {
     };
     assert_eq!(serial(36 * 36 - 1), "");
     assert!(serial(36 * 36).contains("up to 1025 bytes"));
-    assert!(serial(0).contains("specify a count"));
+    // Without a limit, nobody knows their number.
+    assert!(serial(0).contains("up to 1034 bytes"));
     let mixed = |prefix: String| {
         let settings = json!({"item-naming-prefix":prefix,"item-input-file":list});
         refused("MixedLoad", settings)

@@ -359,6 +359,7 @@ impl Engine {
             return Err(error);
         }
         self.check()?;
+        self.settle();
         Ok(prepared)
     }
 

@@ -3,11 +3,10 @@ use super::*;
 use crate::driver::Step;
 use spt_core::WorkerFile;
 use spt_driver_s3_tables::{self as driver, Evidence};
-use spt_engine::{ByteProgress, Connection, Failure, Limits, Report, Sample, Stop, Workload};
-use std::{
-    io::Read,
-    sync::{Arc, atomic::AtomicBool},
+use spt_engine::{
+    ByteProgress, Connection, Control, Failure, Limits, Report, Sample, Stop, Workload,
 };
+use std::{io::Read, sync::Arc};
 
 pub(crate) struct Tables(Arc<driver::Tables>);
 
@@ -110,13 +109,13 @@ pub(crate) fn run(
     step: &Arc<Step>,
     tables: &Arc<Tables>,
     limits: Limits,
-    cancel: &AtomicBool,
+    control: Control,
 ) -> Result<Report, String> {
     let work = Work {
         step: step.clone(),
         tables: tables.clone(),
     };
-    spt_engine::run(Arc::new(work), limits, cancel)
+    spt_engine::run(Arc::new(work), limits, control)
 }
 
 /// What all workers of a step did.

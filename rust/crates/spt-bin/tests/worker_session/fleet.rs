@@ -610,7 +610,7 @@ async fn progress_precedes_verified_receipts_on_real_workers() {
         let (inputs, mut collection) = plan.prepare(&spt_bin::build(), &cancel).unwrap();
 
         let execution = collection
-            .observe(&mut fleet, inputs, cancel, &publish)
+            .observe(&mut fleet, inputs, cancel, &Default::default(), &publish)
             .await
             .unwrap();
         collection
@@ -746,7 +746,7 @@ async fn losing_a_running_worker_is_a_failure_even_when_the_survivor_halts() {
         let (inputs, mut collection) = plan.prepare(&spt_bin::build(), &cancel).unwrap();
 
         let execution = collection
-            .observe(&mut fleet, inputs, cancel, &publish)
+            .observe(&mut fleet, inputs, cancel, &Default::default(), &publish)
             .await
             .unwrap();
         assert!(execution.receipts[0].as_ref().is_ok_and(|r| !r.success));

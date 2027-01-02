@@ -5,7 +5,7 @@ use std::{
     sync::{
         Arc, Mutex, Weak,
         atomic::{
-            AtomicU64,
+            AtomicBool, AtomicU64,
             Ordering::{Acquire, Relaxed, Release},
         },
     },
@@ -61,12 +61,42 @@ impl Counter {
 
 struct Account {
     total: Counter,
+    /// The sum of its pools, which is complete once it has a plan.
+    pools: AtomicU64,
+    planned: AtomicBool,
     budget: Budget,
     memlock: u64,
     pages: Pages,
     group: Group,
     // Signalled when a mapping ends, whichever pool it belonged to.
     refunded: Arc<Notify>,
+}
+
+impl Account {
+    /// What it may still map in all its time.
+    fn promised(&self) -> u64 {
+        let limit = self.total.limit;
+        match self.planned.load(Acquire) {
+            true => self.pools.load(Relaxed).min(limit),
+            false => limit,
+        }
+    }
+}
+
+/// What is left for each driver of a group after the promises to other steps.
+fn beside(
+    taken: u64,
+    mut budget: Budget,
+    memlock: Option<u64>,
+    group: &Group,
+) -> Result<(Budget, u64)> {
+    let free = (budget.bytes - budget.reserve_bytes).saturating_sub(taken);
+    budget.budget_bytes = group.part(budget.budget_bytes.min(free));
+    let memlock = memlock.map_or(u64::MAX, |n| group.part(n.saturating_sub(taken)));
+    if taken > 0 && budget.budget_bytes.min(memlock) == 0 {
+        return Err("other steps have all memory for RDMA buffers");
+    }
+    Ok((budget, memlock))
 }
 
 /// Address space kept for unconfirmed tokens by every step of this process.
@@ -76,8 +106,9 @@ pub struct Engine(Arc<Account>);
 static ACTIVE: Mutex<Vec<Weak<Account>>> = Mutex::new(Vec::new());
 
 impl Engine {
-    /// Recheck capacity in the final worker scope. A second independent
-    /// process budget must never coexist with a live pool or mapping.
+    /// Recheck capacity in the final worker scope. Steps that run at the same
+    /// time each have a budget, and the later one gets no memory that others
+    /// were promised.
     pub fn open(requested: Option<u64>, pages: Pages) -> Result<Self> {
         Self::open_in(&Group::new(1), requested, pages)
     }
@@ -90,15 +121,12 @@ impl Engine {
             .lock()
             .map_err(|_| "RDMA process budget unavailable")?;
         active.retain(|account| account.strong_count() > 0);
-        let mut others = active.iter().filter_map(Weak::upgrade);
-        if !others.all(|other| other.group.is(group)) {
-            return Err("RDMA process budget already active");
-        }
-        let mut budget = spt_nic::linux::capacity()?.budget(requested)?;
-        budget.budget_bytes = group.part(budget.budget_bytes);
-        let memlock = rustix::process::getrlimit(rustix::process::Resource::Memlock)
-            .current
-            .map_or(u64::MAX, |bytes| group.part(bytes));
+        let others = active.iter().filter_map(Weak::upgrade);
+        let others = others.filter(|other| !other.group.is(group));
+        let taken = others.map(|other| other.promised()).sum::<u64>();
+        let budget = spt_nic::linux::capacity()?.budget(requested)?;
+        let memlock = rustix::process::getrlimit(rustix::process::Resource::Memlock).current;
+        let (budget, memlock) = beside(taken, budget, memlock, group)?;
         let engine = Self::new_in(group, budget, memlock, pages);
         active.push(Arc::downgrade(&engine.0));
         Ok(engine)
@@ -112,6 +140,8 @@ impl Engine {
     fn new_in(group: &Group, budget: Budget, memlock: u64, pages: Pages) -> Self {
         Self(Arc::new(Account {
             total: Counter::new(memlock.min(budget.budget_bytes)),
+            pools: AtomicU64::new(0),
+            planned: AtomicBool::new(false),
             budget,
             memlock,
             pages,
@@ -134,7 +164,12 @@ impl Engine {
     pub fn memlock(&self) -> u64 {
         self.0.memlock
     }
+    /// All pools are there.
+    pub(crate) fn settle(&self) {
+        self.0.planned.store(true, Release);
+    }
     pub(crate) fn pool(&self, bytes: u64) -> Pool {
+        self.0.pools.fetch_add(bytes, Relaxed);
         Pool {
             account: self.0.clone(),
             local: Arc::new(Counter::new(bytes)),
@@ -314,5 +349,51 @@ impl Drop for Mapping {
         } else if self.exposed {
             RESERVED.fetch_add(charge.bytes, Relaxed);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use spt_nic::pool::Capacity;
+    const MIB: u64 = 1 << 20;
+
+    #[test]
+    fn a_later_step_gets_what_others_were_not_promised() {
+        let host = Capacity {
+            mem_total_bytes: 64 * MIB,
+            cgroup_limit_bytes: None,
+        };
+        let one = Group::new(1);
+        // 32 MiB stay free for everything else.
+        for (taken, requested, memlock, group, expected) in [
+            (0, None, None, &one, Some((32, u64::MAX / MIB))),
+            (0, Some(8), Some(0), &one, Some((8, 0))),
+            (12, None, Some(40), &one, Some((20, 28))),
+            (12, None, Some(40), &Group::new(4), Some((5, 7))),
+            (28, Some(8), None, &one, Some((4, u64::MAX / MIB))),
+            (20, Some(8), None, &one, Some((8, u64::MAX / MIB))),
+            (32, None, None, &one, None),
+            (12, None, Some(12), &one, None),
+        ] {
+            let budget = host.budget(requested.map(|n| n * MIB)).unwrap();
+            let left = beside(taken * MIB, budget, memlock.map(|n| n * MIB), group);
+            let left = left.map(|(budget, memlock)| (budget.budget_bytes / MIB, memlock / MIB));
+            assert_eq!(left.ok(), expected, "{taken} {requested:?} {memlock:?}");
+        }
+    }
+
+    #[test]
+    fn a_step_is_promised_its_pools() {
+        let host = Capacity {
+            mem_total_bytes: 64 * MIB,
+            cgroup_limit_bytes: None,
+        };
+        let engine = Engine::new(host.budget(None).unwrap(), u64::MAX, Pages::Transparent);
+        let _pools = [engine.pool(3 * MIB), engine.pool(MIB)];
+        // There may be more to come.
+        assert_eq!(engine.0.promised(), 32 * MIB);
+        engine.settle();
+        assert_eq!(engine.0.promised(), 4 * MIB);
     }
 }

@@ -1,9 +1,12 @@
-//! The trusted command subset is implemented directly. No shell, executable
-//! search, child environment, process listing or inherited input is available.
+//! What scripts can do besides their steps. `spt.exec` is a small set of tools for
+//! item files, without a shell or any program of the host. Only trusted scripts
+//! have them, and only these can start programs.
 
 use super::Budget;
 
 mod files;
+#[cfg(unix)]
+mod processes;
 mod tools;
 use rquickjs::{Ctx, Exception, Function, Object};
 use serde::Deserialize;
@@ -19,25 +22,21 @@ use std::{
 };
 use tools::{Outputs, Tool};
 
-const ENV: &str = "
-    APPEND_COUNT BASE_ITEMS_COUNT CONCURRENCY_LEVEL COUNT_LIMIT FILE_NAME
-    FIRST_STEP_COUNT_LIMIT FIRST_STEP_DURATION_LIMIT ITEMS_FILE ITEMS_FILE_0
-    ITEMS_FILE_1 ITEMS_FILE_2 ITEM_DATA_SIZE ITEM_DST_PATH ITEM_INPUT_FILE
-    ITEM_INPUT_PATH ITEM_LIST_FILE ITEM_LIST_FILE_0 ITEM_LIST_FILE_1 ITEM_OUTPUT_FILE
-    ITEM_OUTPUT_PATH ITEM_SRC_PATH LOAD_STEP_ID PART_SIZE RANDOM_BYTE_RANGE_COUNT
-    SIZE_LIMIT STEP_ID_CREATE STEP_ID_READ STEP_ID_UPDATE STEP_LIMIT_COUNT
-    UPDATE_RANDOM_RANGES_COUNT ZONE1_ADDRS ZONE2_ADDRS
-    S3_BUCKET S3_ENDPOINT S3_PORT S3_REGION S3_SSL_ENABLED S3_ACCESS_KEY
-    S3_SECRET_KEY S3_SESSION_TOKEN INTEGRITY_COUNT INTEGRITY_ITEMS_FILE
-    INTEGRITY_OBJECT_SIZE INTEGRITY_PREFIX INTEGRITY_THREADS LIST_CONCURRENCY
-    LIST_DELIMITER LIST_DURATION LIST_FETCH_METADATA LIST_INCLUDE_VERSIONS
-    LIST_OBJECT_LIMIT LIST_PAGE_SIZE LIST_PREFIX LIST_SHARDING_CHARSET
-    LIST_SHARDING_MODE LIST_SHARDING_RADIX";
+/// The variables whose values no script prints by accident.
+const SECRETS: [&str; 7] = [
+    "S3_ACCESS_KEY",
+    "S3_SECRET_KEY",
+    "S3_SESSION_TOKEN",
+    "AWS_ACCESS_KEY_ID",
+    "AWS_SECRET_ACCESS_KEY",
+    "AWS_SESSION_TOKEN",
+    "SPT_API_TOKEN",
+];
 
 // Protect against accidental printing of credentials available to a
 // trusted script. A script that deliberately transforms a secret is still
 // trusted code. Remote scripts never receive these values.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct Secrets(Vec<String>);
 
 impl Secrets {
@@ -45,7 +44,7 @@ impl Secrets {
         let mut values = Self::default();
         if trusted {
             values.collect(config, false);
-            for key in ["S3_ACCESS_KEY", "S3_SECRET_KEY", "S3_SESSION_TOKEN"] {
+            for key in SECRETS {
                 if let Ok(value) = std::env::var(key)
                     && !value.is_empty()
                 {
@@ -109,26 +108,29 @@ pub(super) fn install<'js>(
     host: &Object<'js>,
     budget: Rc<Budget>,
     home: &Path,
-    trusted: bool,
     config: &Value,
 ) -> rquickjs::Result<()> {
+    let trusted = budget.trusted;
     let environment = Object::new(ctx.clone())?;
     if trusted {
-        for name in ENV.split_whitespace() {
-            if let Ok(value) = std::env::var(name) {
+        for (name, value) in std::env::vars_os() {
+            if let (Some(name), Some(value)) = (name.to_str(), value.to_str()) {
                 environment.set(name, value)?;
             }
         }
     }
     host.set("env", environment)?;
-    host.set(
-        "home",
-        if trusted {
-            home.to_string_lossy().into_owned()
-        } else {
-            ".".into()
-        },
-    )?;
+    // Relative names of steps, files and programs begin at the last one.
+    let here = || std::env::current_dir().unwrap_or_default();
+    let (home_name, directory) = match trusted {
+        true => (
+            home.to_string_lossy().into(),
+            here().to_string_lossy().into(),
+        ),
+        false => (".".to_owned(), ".".to_owned()),
+    };
+    host.set("home", home_name)?;
+    host.set("directory", directory)?;
 
     // Do not inject the engine's configuration object into JavaScript. Node
     // scenarios may only query non-sensitive scalar workload settings.
@@ -172,7 +174,8 @@ pub(super) fn install<'js>(
                 .map_err(|e| Exception::throw_type(&ctx, e))
         })?,
     )?;
-    let output = Rc::new(Cell::new(64 * 1024));
+    let most = if trusted { usize::MAX } else { 64 * 1024 };
+    let output = Rc::new(Cell::new(most));
     let remaining = output.clone();
     let secrets = Rc::new(Secrets::new(config, trusted));
     let credentials = secrets.clone();
@@ -185,21 +188,98 @@ pub(super) fn install<'js>(
                 .map_err(|reason| Exception::throw_type(&ctx, reason))
         })?,
     )?;
+    let mkdirs = move |ctx: Ctx<'_>, path: String| {
+        let new = match trusted {
+            true => mkdirs(Path::new(&path)),
+            false => Err(UNTRUSTED.into()),
+        };
+        new.map_err(|e| Exception::throw_type(&ctx, &e))
+    };
+    host.set("mkdirs", Function::new(ctx.clone(), mkdirs)?)?;
+    #[cfg(unix)]
+    programs(ctx, host, &budget, &secrets)?;
     let home = home.to_owned();
     host.set(
         "exec",
         Function::new(ctx.clone(), move |ctx: Ctx<'_>, json: String| {
             if !trusted {
-                return Err(Exception::throw_type(
-                    &ctx,
-                    "process and file helpers require a trusted local scenario",
-                ));
+                return Err(Exception::throw_type(&ctx, UNTRUSTED));
             }
             command(&budget, &home, &json, &output, &secrets)
                 .map_err(|e| Exception::throw_type(&ctx, &e))
         })?,
     )?;
     Ok(())
+}
+
+const UNTRUSTED: &str = "process and file helpers require a trusted local scenario";
+
+/// Whether the directory is new.
+fn mkdirs(path: &Path) -> Result<bool, String> {
+    let new = !path.is_dir();
+    std::fs::create_dir_all(path)
+        .map(|()| new)
+        .map_err(|e| format!("cannot make the directory {}: {e}", path.display()))
+}
+
+/// The programs that a script has started.
+#[derive(Default)]
+pub(super) struct Programs {
+    #[cfg(unix)]
+    all: std::cell::RefCell<processes::Processes>,
+}
+
+impl Programs {
+    pub(super) fn end_all(&self) {
+        #[cfg(unix)]
+        self.all.borrow_mut().end_all();
+    }
+}
+
+#[cfg(unix)]
+fn programs<'js>(
+    ctx: &Ctx<'js>,
+    host: &Object<'js>,
+    budget: &Rc<Budget>,
+    secrets: &Rc<Secrets>,
+) -> rquickjs::Result<()> {
+    let throw = |ctx: &Ctx<'_>, e: String| Exception::throw_type(ctx, &e);
+    let (own, hidden) = (budget.clone(), secrets.clone());
+    let spawn = move |ctx: Ctx<'_>, json: String| {
+        let start = || {
+            own.check()?;
+            if !own.trusted {
+                return Err(UNTRUSTED.into());
+            }
+            let given = serde_json::from_str(&json).map_err(|_| "invalid program or options")?;
+            own.programs.all.borrow_mut().start(&given, &hidden)
+        };
+        start().map_err(|e| throw(&ctx, e))
+    };
+    host.set("spawn", Function::new(ctx.clone(), spawn)?)?;
+    let own = budget.clone();
+    let line = move |ctx: Ctx<'_>, process: usize, place: usize| {
+        let start = Instant::now();
+        let line = (own.programs.all.borrow_mut()).line(&own, process, place);
+        own.excuse(start);
+        line.map_err(|e| throw(&ctx, e))
+    };
+    host.set("line", Function::new(ctx.clone(), line)?)?;
+    let own = budget.clone();
+    let exited = move |ctx: Ctx<'_>, process: usize, millis: f64| {
+        let start = Instant::now();
+        let most = super::limit(millis);
+        let code = (own.programs.all.borrow_mut()).wait(&own, process, most);
+        own.excuse(start);
+        code.map_err(|e| throw(&ctx, e))
+    };
+    host.set("exited", Function::new(ctx.clone(), exited)?)?;
+    let own = budget.clone();
+    let end = move |ctx: Ctx<'_>, process: usize, force: bool| {
+        let ended = (own.programs.all.borrow_mut()).end(process, force);
+        ended.map_err(|e| throw(&ctx, e))
+    };
+    host.set("end", Function::new(ctx.clone(), end)?)
 }
 
 fn charge(remaining: &Cell<usize>, n: usize) -> Result<(), &'static str> {
@@ -219,7 +299,6 @@ pub(super) struct Command {
     #[serde(default)]
     pub argv: Vec<String>,
     pub cwd: Option<PathBuf>,
-    pub mkdir: Option<PathBuf>,
     pub stdout: Option<Redirect>,
     pub stderr: Option<Redirect>,
     #[serde(default)]
@@ -261,14 +340,25 @@ fn diagnostic(text: String) -> Result<(), &'static str> {
             });
         tx
     });
+    const PATIENCE: Duration = Duration::from_millis(100);
     let (ack, status) = mpsc::channel();
-    match writer.try_send((text, ack)) {
-        Ok(()) => match status.recv_timeout(Duration::from_millis(100)) {
-            Ok(true) | Err(mpsc::RecvTimeoutError::Timeout) => Ok(()),
-            _ => Err("scenario output failed"),
-        },
-        Err(mpsc::TrySendError::Full(_)) => Ok(()),
-        Err(mpsc::TrySendError::Disconnected(_)) => Err("scenario output failed"),
+    let until = Instant::now() + PATIENCE;
+    let mut message = (text, ack);
+    loop {
+        match writer.try_send(message) {
+            Ok(()) => break,
+            // Programs write beside the script.
+            Err(mpsc::TrySendError::Full(again)) if Instant::now() < until => {
+                std::thread::sleep(Duration::from_millis(1));
+                message = again;
+            }
+            Err(mpsc::TrySendError::Full(_)) => return Ok(()),
+            Err(mpsc::TrySendError::Disconnected(_)) => return Err("scenario output failed"),
+        }
+    }
+    match status.recv_timeout(PATIENCE) {
+        Ok(true) | Err(mpsc::RecvTimeoutError::Timeout) => Ok(()),
+        _ => Err("scenario output failed"),
     }
 }
 
@@ -312,13 +402,6 @@ fn command(
     }
     let mut cmd: Command =
         serde_json::from_str(json).map_err(|_| "invalid scenario command or options")?;
-    if let Some(path) = cmd.mkdir {
-        if !cmd.argv.is_empty() {
-            return Err("cannot combine mkdir and a scenario command".into());
-        }
-        files::directory(home, &path, true)?;
-        return Ok(String::new());
-    }
     // Accept only the simple shell spelling used by generated scenarios.
     // Never pass interpolated paths to a shell.
     let mut args: Vec<&str> = cmd.argv.iter().map(String::as_str).collect();
@@ -331,7 +414,7 @@ fn command(
         args = line.split_whitespace().collect();
     }
     if let Some(cwd) = &cmd.cwd {
-        files::directory(home, cwd, false)?;
+        files::directory(home, cwd)?;
     }
     let work = match args.as_slice() {
         ["sleep", seconds] => Work::Sleep(seconds_of(seconds)?),

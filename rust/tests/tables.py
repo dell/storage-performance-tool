@@ -622,7 +622,6 @@ def settings_are_checked_before_the_first_request(run, work):
         (step("tableWrite", 1, "--storage-net-interfaces=lo"), "NIC Sets require an S3 object workload"),
         (step("tableWrite", 1, "--storage-net-endpoint-selection=round-robin"), "needs storage.driver.type=s3"),
         (step("tableWrite", 1, "--storage-targetBucket-count=2"), "requires the s3, s3-rdma or s3-aws storage driver"),
-        (step("tableWrite", 0), "specify a count, duration"),
         (step("tableWrite", 1, "--item-data-ranges-threshold=1KB", op="noop"), "needs item.data.ranges.threshold=0"),
         (step("catalogSeed", 1, "--item-naming-type=serial", "--item-naming-seed=-1"), "needs item.naming.seed of 0 or more"),
     ]:

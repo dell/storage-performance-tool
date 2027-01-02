@@ -1,5 +1,5 @@
 use serde_json::{Value, json};
-use spt_js::{Event, Load, Output, execute, validate, validate_path};
+use spt_js::{Event, Load, Output, Steps, execute, validate, validate_path};
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -81,7 +81,7 @@ fn collect(script: &str, trusted: bool) -> Result<Vec<(String, Value)>, String> 
         Path::new("/scenario"),
         trusted,
         Arc::default(),
-        |load| {
+        |load: Load| {
             assert!(load.appended.is_empty());
             steps.push((load.class, one(load.config)));
             Ok(())
@@ -178,16 +178,14 @@ fn read_templates_preserve_item_handoff() {
 }
 
 #[test]
-fn completed_handles_and_config_snapshots() {
+fn configurations_are_snapshots() {
     let steps = collect(
         r#"
         const patch = {a:{list:[1],x:1}};
         const base = Load.config(patch);
         patch.a.list.push(3);
         const l = new java.util.ArrayList(); l.add(2);
-        const handle = base.config({a:{list:l}}).start();
-        if (!handle.await(1, java.util.concurrent.TimeUnit.SECONDS)) throw Error("timeout");
-        handle.stop().close();
+        base.config({a:{list:l}}).run();
         base.run();
         Load.config({driver:config.stringVal("storage-driver-type")}).run();
     "#,
@@ -197,6 +195,87 @@ fn completed_handles_and_config_snapshots() {
     assert_eq!(steps[0].1, json!({"a":{"list":[2],"x":1}}));
     assert_eq!(steps[1].1, json!({"a":{"list":[1],"x":1}}));
     assert_eq!(steps[2].1, json!({"driver":"dummy-mock"}));
+}
+
+/// The requests of a script, as text. Each step goes on until it is stopped.
+#[derive(Default)]
+struct Asked(Vec<String>);
+
+impl Steps for &mut Asked {
+    fn run(&mut self, load: Load) -> Result<(), String> {
+        self.0.push(format!("run {}", load.class));
+        Ok(())
+    }
+
+    fn start(&mut self, load: Load) -> Result<usize, String> {
+        self.0.push(format!("start {}", load.class));
+        Ok(self.0.len())
+    }
+
+    fn wait(&mut self, step: usize, most: Option<Duration>) -> Result<bool, String> {
+        self.0.push(format!("wait {step} {most:?}"));
+        Ok(most.is_none())
+    }
+}
+
+fn asked(script: &str) -> Result<Vec<String>, String> {
+    let mut asked = Asked::default();
+    let (here, never) = (Path::new("."), Arc::default());
+    execute(script, &json!({}), here, false, never, &mut asked)?;
+    Ok(asked.0)
+}
+
+#[test]
+fn steps_run_beside_each_other() {
+    let calls = asked(
+        r#"
+        const { SECONDS, DAYS } = java.util.concurrent.TimeUnit;
+        const a = CreateLoad.config({n: 1}).start();
+        const b = ReadLoad.start();
+        if (b.start() !== b || a.await() !== a || b.stop() !== b) throw Error("another step");
+        if (b.await(2, SECONDS) !== false) throw Error("it is not over");
+        b.await(1e30, DAYS);
+        a.run();
+        b.close();
+        // Nothing has begun.
+        DeleteLoad.stop().run();
+        b.config({}).run();
+        const message = use => { try { use(); } catch (e) { return e.message; } };
+        for (const step of [a, b, DeleteLoad]) {
+            step.stop().close();
+            for (const again of ["run", "start", "await"]) {
+                if (!message(() => step[again]())?.startsWith("this step object has already run;")) {
+                    throw Error("it can " + again + " again");
+                }
+            }
+        }
+        if (!message(() => StatLoad.await())?.includes("start() has to come before await()") ||
+            !message(() => StatLoad.start().await(1))?.includes("TimeUnit") ||
+            !message(() => StatLoad.await(-1, SECONDS))?.includes("TimeUnit")) throw Error("no message");
+    "#,
+    )
+    .unwrap();
+    let most = format!("wait 2 {:?}", Some(Duration::MAX));
+    let expected = [
+        "start CreateLoad",
+        "start ReadLoad",
+        "wait 1 None",
+        "wait 2 Some(0ns)",
+        "wait 2 Some(2s)",
+        &most,
+        "wait 1 None",
+        "wait 2 Some(0ns)",
+        "run DeleteLoad",
+        "run ReadLoad",
+        "start StatLoad",
+    ];
+    assert_eq!(calls, expected);
+}
+
+#[test]
+fn only_an_engine_for_it_starts_steps() {
+    let error = collect("Load.start()", true).unwrap_err();
+    assert_eq!(error, "steps cannot run at the same time here");
 }
 
 #[test]
@@ -219,7 +298,7 @@ fn failure_is_terminal_even_if_caught() {
         Path::new("."),
         false,
         Arc::default(),
-        |_| {
+        |_: Load| {
             calls += 1;
             Err("step rejected".into())
         },
@@ -285,7 +364,7 @@ fn diagnostics_and_resource_bounds() {
             "asynchronous",
         ),
         ("throw {}", "uncaught JavaScript value"),
-        ("ReadVerifyLoad.run()", "ReadVerifyLoad"),
+        ("ReadLoad.append({})", "ReadLoad: append()"),
         (
             "Promise.resolve().then(() => Load.run()); 1",
             "asynchronous",
@@ -322,7 +401,7 @@ fn cancellation_during_javascript_and_host_sleep() {
                 Path::new("."),
                 true,
                 cancel.clone(),
-                |_| {
+                |_: Load| {
                     scope.spawn(|| {
                         thread::sleep(Duration::from_millis(30));
                         cancel.store(true, Ordering::Release);
@@ -338,17 +417,17 @@ fn cancellation_during_javascript_and_host_sleep() {
 }
 
 #[test]
-fn local_environment_is_allowlisted_and_never_reaches_node_scripts() {
+fn only_local_scripts_have_the_environment() {
     // A child test process supplies deterministic environment values without
     // mutating the shared test runner environment.
     if std::env::var_os("SPT_TEST_JS_ENV_CHILD").is_none() {
         let status = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "local_environment_is_allowlisted_and_never_reaches_node_scripts",
-            ])
+            .args(["--exact", "only_local_scripts_have_the_environment"])
             .env("SPT_TEST_JS_ENV_CHILD", "1")
             .env("S3_BUCKET", "sample")
+            .env("Load", "no step")
+            .env("undefined", "something")
+            .env("OWN", "1")
             .status()
             .unwrap();
         assert!(status.success());
@@ -357,22 +436,24 @@ fn local_environment_is_allowlisted_and_never_reaches_node_scripts() {
     let script = r#"
         const v = java.lang.System.getenv("S3_BUCKET");
         Load.config({
-            outside: spt.env("SPT_TEST_JS_ENV_CHILD"),
+            missing: spt.env("SPT_TEST_JS_NONE"),
             global: typeof S3_BUCKET,
+            own: typeof OWN === "undefined" ? null : OWN + undefined,
             bucket: spt.env("S3_BUCKET","fallback"),
             javaValue: v == null ? null : [String(v), v.length()],
             property: java.lang.System.getProperty("user.dir")
         }).run();
     "#;
     let local = collect(script, true).unwrap();
+    let here = std::env::current_dir().unwrap();
     assert_eq!(
         local[0].1,
-        json!({"outside":null,"global":"string","bucket":"sample","javaValue":["sample",6],"property":"/scenario"})
+        json!({"missing":null,"global":"string","own":"1undefined","bucket":"sample","javaValue":["sample",6],"property":here})
     );
     let node = collect(script, false).unwrap();
     assert_eq!(
         node[0].1,
-        json!({"outside":null,"global":"undefined","bucket":"fallback","javaValue":null,"property":"."})
+        json!({"missing":null,"global":"undefined","own":null,"bucket":"fallback","javaValue":null,"property":"."})
     );
 }
 
@@ -402,36 +483,19 @@ fn node_context_exposes_no_process_file_or_secret_access() {
 
 #[test]
 #[cfg(unix)]
-fn local_commands_stream_redirect_and_stay_inside_home() {
+fn local_commands_stay_inside_home() {
     let root = std::env::temp_dir().join(format!("spt-js-test-{}", std::process::id()));
     fs::create_dir(&root).unwrap();
     let home = root.join("home");
     fs::create_dir(&home).unwrap();
-    let run = |source| {
-        execute(source, &json!({}), &home, true, Arc::default(), |_| {
-            panic!("unexpected load")
-        })
-    };
+    let run = |source| trusted(source, &home);
     run(r#"
-        const PB = java.lang.ProcessBuilder;
-        const args = new java.util.ArrayList(["echo", "first"]);
         const file = new java.io.File(spt.homeDir(), "data/items.csv");
-        file.getParentFile().mkdirs();
-        const pb = new PB(args).directory(file.getParentFile()).redirectError(PB.Redirect.INHERIT);
-        pb.redirectOutput(PB.Redirect.to(file)).start().waitFor();
-        pb.command("echo", "second").redirectOutput(PB.Redirect.appendTo(file)).start().waitFor();
-        const proc = new PB("/bin/sh", "-c", "echo Hello world!").redirectErrorStream(true).start();
-        const reader = new java.io.BufferedReader(new java.io.InputStreamReader(proc.getInputStream()));
-        if (reader.readLine() !== "Hello world!" || reader.readLine() !== null || proc.waitFor() !== 0) {
-            throw Error("process output mismatch");
-        }
-        reader.close();
+        if (!file.getParentFile().mkdirs() || file.getParentFile().mkdirs()) throw Error("not new once");
+        spt.exec(["echo", "first"], {stdout: {to: file.toString()}});
         if (spt.exec(["echo","ok"]).stdout !== "ok\n") throw Error("bad stdout");
-    "#).unwrap();
-    assert_eq!(
-        fs::read_to_string(home.join("data/items.csv")).unwrap(),
-        "first\nsecond\n"
-    );
+    "#)
+    .unwrap();
     fs::write(root.join("other.csv"), "outside").unwrap();
     for script in [
         "spt.exec(['sh','-c','echo ok; rm -f data/items.csv'])",
@@ -456,9 +520,129 @@ fn local_commands_stream_redirect_and_stay_inside_home() {
         "outside"
     );
     assert!(home.join("data/items.csv").is_file());
-    run("new java.lang.ProcessBuilder('sh','-c','rm -f data/items.csv').inheritIO().start().waitFor()").unwrap();
-    assert!(!home.join("data/items.csv").exists());
     fs::remove_dir_all(root).unwrap();
+}
+
+/// Run a script that has no steps.
+#[cfg(unix)]
+fn trusted(source: &str, home: &Path) -> Result<(), String> {
+    let config = json!({"storage": {"auth": {"secret": "hidden-key"}}});
+    let none = |_: Load| panic!("unexpected load");
+    execute(source, &config, home, true, Arc::default(), none)
+}
+
+#[test]
+#[cfg(unix)]
+fn a_trusted_script_starts_programs() {
+    let root = tempfile::tempdir().unwrap();
+    trusted(
+        r#"
+        const PB = java.lang.ProcessBuilder, { MILLISECONDS, SECONDS } = java.util.concurrent.TimeUnit;
+        const reader = stream => new java.io.BufferedReader(new java.io.InputStreamReader(stream));
+        const same = (is, expected) => {
+            if (JSON.stringify(is) !== JSON.stringify(expected)) {
+                throw Error(JSON.stringify(is) + " is not " + JSON.stringify(expected));
+            }
+        };
+        const file = new java.io.File(spt.homeDir(), "items.csv");
+        const pb = new PB(new java.util.ArrayList(["echo", "first"])).directory(file.getParentFile());
+        pb.redirectError(PB.Redirect.INHERIT).redirectOutput(file).start().waitFor();
+        pb.command("sh", "-c", "pwd; echo second").redirectOutput(PB.Redirect.appendTo(file)).start().waitFor();
+
+        // Both run at the same time, and a pipe of the host holds less than they write.
+        const script = "echo one; echo two >&2; seq 20000; read line || echo none; exit 3";
+        const both = [1, 2].map(() => new PB("/bin/sh", "-c", script).start());
+        same(both.map(one => one.waitFor()), [3, 3]);
+        for (const one of both) {
+            const out = reader(one.getInputStream()), errors = reader(one.getErrorStream());
+            same([out.readLine(), out.readLine(), errors.readLine(), errors.readLine()], ["one", "1", "two", null]);
+            let last, line;
+            while ((line = out.readLine()) !== null) last = line;
+            same([last, one.exitValue(), one.isAlive()], ["none", 3, false]);
+            out.close();
+        }
+        const merged = new PB("sh", "-c", "echo a; echo b >&2; printf 'c\r\n\nd'").redirectErrorStream(true).start();
+        const lines = reader(merged.getInputStream());
+        same([1, 2, 3, 4, 5, 6].map(() => lines.readLine()), ["a", "b", "c", "", "d", null]);
+        same(reader(merged.getErrorStream()).readLine(), null);
+
+        const long = new PB("sleep", "60").start();
+        same([long.isAlive(), long.waitFor(20, MILLISECONDS)], [true, false]);
+        try { long.exitValue(); throw Error("it has ended"); } catch (e) { same(e.message, "process has not exited"); }
+        long.destroy();
+        same([long.waitFor(5, SECONDS), long.exitValue()], [true, 143]);
+        same(new PB("sleep", "60").inheritIO().start().destroyForcibly().waitFor(), 137);
+    "#,
+        root.path(),
+    )
+    .unwrap();
+    let here = root.path().canonicalize().unwrap();
+    assert_eq!(
+        fs::read_to_string(root.path().join("items.csv")).unwrap(),
+        format!("first\n{}\nsecond\n", here.display())
+    );
+    for (script, expected) in [
+        ("new PB('/no/such/program').start()", "cannot run program"),
+        ("new PB([]).start()", "a program has no name"),
+        (
+            "new PB('echo').directory('/no/such').start()",
+            "cannot run program",
+        ),
+        (
+            "new PB('echo').redirectOutput(PB.Redirect.to('/no/such/file')).start()",
+            "cannot write /no/such/file",
+        ),
+        (
+            "const p = new PB('sh', '-c', 'seq 400000').start(); p.waitFor(); \
+          reader(p.getInputStream()).readLine()",
+            "over 1 MiB",
+        ),
+        (
+            "new java.io.File('/dev/null/x').mkdirs()",
+            "cannot make the directory",
+        ),
+    ] {
+        let source = "const PB = java.lang.ProcessBuilder; const reader = stream => \
+                      new java.io.BufferedReader(new java.io.InputStreamReader(stream));"
+            .to_owned()
+            + script;
+        let error = trusted(&source, root.path()).unwrap_err();
+        assert!(error.contains(expected), "{script}: {error}");
+    }
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn programs_end_with_the_scenario() {
+    let root = tempfile::tempdir().unwrap();
+    let start = Instant::now();
+    for end in ["", "throw Error('over');"] {
+        let script = format!(
+            r#"
+            const start = text => new java.lang.ProcessBuilder("sh", "-c", text).directory(spt.homeDir()).start();
+            start("sleep 60 & echo $! > child; trap 'echo asked > asked; exit' TERM; echo > ready; wait");
+            // This one has ended, but not what it has started.
+            start("sleep 60 & echo $! > second").waitFor();
+            while (start("test -s child && test -e ready").waitFor()) spt.sleep(5);
+            {end}"#
+        );
+        assert_eq!(trusted(&script, root.path()).is_err(), !end.is_empty());
+        for name in ["child", "second"] {
+            let pid = fs::read_to_string(root.path().join(name)).unwrap();
+            let state = || fs::read_to_string(format!("/proc/{}/stat", pid.trim()));
+            while state().is_ok_and(|text| !text.contains(") Z ")) {
+                assert!(
+                    start.elapsed() < Duration::from_secs(10),
+                    "{name} is still there"
+                );
+                thread::sleep(Duration::from_millis(5));
+            }
+        }
+        assert!(root.path().join("asked").exists());
+        for name in ["child", "second", "asked", "ready"] {
+            fs::remove_file(root.path().join(name)).unwrap();
+        }
+    }
 }
 
 #[test]
@@ -473,7 +657,14 @@ fn item_files_can_be_prepared_without_a_shell() {
         let source = format!(
             "const at = {{cwd: 'log/a'}}, to = (path, key = 'to') => ({{...at, stdout: {{[key]: spt.homeDir() + '/log/a/' + path}}}}); {source}"
         );
-        execute(&source, &json!({}), &home, true, Arc::default(), |_| Ok(()))
+        execute(
+            &source,
+            &json!({}),
+            &home,
+            true,
+            Arc::default(),
+            |_: Load| Ok(()),
+        )
     };
     fs::write(file("items.csv"), "one\ntwo\nthree\nfour\nfive").unwrap();
     run("spt.exec(['cp', 'items.csv', 'a'], at);
@@ -573,7 +764,7 @@ fn a_relative_home_is_found_from_every_directory() {
         home,
         true,
         Arc::default(),
-        |_| Ok(()),
+        |_: Load| Ok(()),
     )
     .unwrap();
     assert_eq!(fs::read(dir.path().join("log/a/two")).unwrap(), b"1");

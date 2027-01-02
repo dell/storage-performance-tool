@@ -4,6 +4,8 @@
 pub enum Stop {
     Exhausted,
     Deadline,
+    /// The scenario did not want to wait any longer.
+    Script,
     ByteLimit,
     NoByteProgress,
     FailureLimit,
@@ -12,9 +14,10 @@ pub enum Stop {
 }
 
 impl Stop {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::Exhausted,
         Self::Deadline,
+        Self::Script,
         Self::ByteLimit,
         Self::NoByteProgress,
         Self::FailureLimit,
@@ -27,6 +30,7 @@ impl Stop {
         match self {
             Self::Exhausted => "Exhausted",
             Self::Deadline => "Deadline",
+            Self::Script => "Script",
             Self::ByteLimit => "ByteLimit",
             Self::NoByteProgress => "NoByteProgress",
             Self::FailureLimit => "FailureLimit",
@@ -44,6 +48,7 @@ impl Stop {
         match self {
             Self::Exhausted => "exhausted",
             Self::Deadline => "time",
+            Self::Script => "script",
             Self::ByteLimit => "size",
             Self::NoByteProgress => "no-byte-progress",
             Self::FailureLimit => "failure-limit",

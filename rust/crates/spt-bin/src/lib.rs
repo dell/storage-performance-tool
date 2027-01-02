@@ -14,7 +14,7 @@ pub use driver::{deletes::evidence::has_left, integrity::damaged};
 ))]
 pub use scenario::participant;
 pub use scenario::{
-    Allowed, PreparedStep, Resolved, Scenario, StepError, ValidatedStep, distributed,
+    Allowed, PreparedStep, Resolved, Scenario, StepError, ValidatedStep, beside, distributed,
 };
 use spt_build_info::EngineBuildInfo;
 use spt_config::Config;

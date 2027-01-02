@@ -3,6 +3,7 @@
 use super::*;
 use serde::Serialize;
 use serde_json::Value;
+use spt_bin::beside::is_last;
 use spt_cli::Run;
 use spt_integrity::{Error, publish::Staged};
 use spt_results::{
@@ -83,17 +84,9 @@ impl Ledger {
             Value::Array(rows) => rows.as_slice(),
             row => std::slice::from_ref(row),
         };
-        // Those of a step that has lost a worker are never terminal.
-        let partial = |row: &Value| {
-            row["partial"] == true && ["FAILED", "STOPPED"].iter().any(|end| row["state"] == *end)
-        };
-        if !rows
-            .iter()
-            .any(|row| row["terminal"] == true || partial(row))
-        {
-            return;
-        }
-        let is_sum = |row: &&Value| row["scope"] == "fleet";
+        // Other steps can still run.
+        let rows: Vec<_> = rows.iter().filter(|row| is_last(row)).collect();
+        let is_sum = |row: &&&Value| row["scope"] == "fleet";
         let fleet = rows.iter().any(|row| is_sum(&row));
         let mut steps = BTreeMap::<&str, Detail>::new();
         for row in rows.iter().filter(|row| !fleet || is_sum(row)) {
@@ -101,7 +94,7 @@ impl Ledger {
                 continue;
             };
             let detail = steps.entry(id).or_default();
-            detail.partial |= partial(row);
+            detail.partial |= row["partial"] == true;
             let count = |name| row["operations"][name].as_u64().unwrap_or(0);
             let operation = row["op_type"].as_str().unwrap_or_default();
             let counts = detail.counts.entry(operation.to_owned()).or_default();

@@ -206,10 +206,10 @@ impl Receipt {
         let (ids, ops): (Vec<_>, Vec<_>) = planned.unzip();
         let state = &rows.first().ok_or(INVALID)?["state"];
         // The worker's log says why.
+        let cut_short = custody["stop"] == Stop::Script.name();
         let gap = op == OpType::List
             && state == "FAILED"
-            && custody["stop"] == Stop::Exhausted.name()
-            && counts.accepted > 0
+            && (cut_short || custody["stop"] == Stop::Exhausted.name() && counts.accepted > 0)
             && end.terminal;
         // Only the controller judges what became of the objects.
         let removes = expected.deletes.is_some();
@@ -219,7 +219,7 @@ impl Receipt {
                 if e.success
                     && !stalled
                     && !expected.withheld
-                    && (counts.accepted > 0 || removes)
+                    && (counts.accepted > 0 || removes || cut_short && counts.failed == 0)
                     && end.reconciled =>
             {
                 "COMPLETED"

@@ -265,7 +265,9 @@ fn own_objects_repeat_until_they_fail() {
 
 #[test]
 fn a_load_that_another_one_stops_was_not_cancelled() {
-    use Stop::{ByteLimit, Cancelled, Deadline, Error, Exhausted, FailureLimit, NoByteProgress};
+    use Stop::{
+        ByteLimit, Cancelled, Deadline, Error, Exhausted, FailureLimit, NoByteProgress, Script,
+    };
     let told = |loads: Vec<Stage>, stop| {
         loads[1].stopped(stop);
         let told = loads.iter().map(|load| {
@@ -288,7 +290,7 @@ fn a_load_that_another_one_stops_was_not_cancelled() {
         [Some(FailureLimit), None, Some(FailureLimit)]
     );
     for loads in [pipeline, weighted] {
-        for stop in [Deadline, NoByteProgress] {
+        for stop in [Deadline, Script, NoByteProgress] {
             assert_eq!(told(loads(), stop), [Some(stop), None, Some(stop)]);
         }
         for stop in [Cancelled, Error] {
@@ -304,12 +306,15 @@ fn a_load_that_another_one_stops_was_not_cancelled() {
 
 #[test]
 fn a_load_hands_nothing_on_when_the_step_stops() {
-    use Stop::{ByteLimit, Cancelled, Deadline, Error, Exhausted, FailureLimit, NoByteProgress};
+    use Stop::{
+        ByteLimit, Cancelled, Deadline, Error, Exhausted, FailureLimit, NoByteProgress, Script,
+    };
     for (stop, given) in [
         (Exhausted, 1),
         (ByteLimit, 1),
         (FailureLimit, 1),
         (Deadline, 0),
+        (Script, 0),
         (NoByteProgress, 0),
         (Cancelled, 0),
         (Error, 0),

@@ -283,6 +283,7 @@ fn only(load: LoadInput) -> StepInput {
     StepInput {
         kind: spt_core::StepKind::Ordinary,
         loads: vec![load],
+        taken: 0,
     }
 }
 

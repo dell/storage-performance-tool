@@ -187,25 +187,28 @@ fn memlock_is_mandatory_and_warn_never_lifts_either_limit() {
 
 #[test]
 fn one_process_ceiling_survives_a_dropped_engine_handle() {
-    let engine = Engine::open(Some(4096), Pages::Transparent).unwrap();
-    let pool = engine.pool(4096);
+    let most = spt_nic::linux::capacity().unwrap().budget(None).unwrap();
+    let most = most.bytes - most.reserve_bytes;
+    let engine = Engine::open(Some(most), Pages::Transparent).unwrap();
+    // Only what was not promised is left, or the limit for locked memory.
+    let share = |engine: &Engine| engine.budget().budget_bytes.min(engine.memlock());
+    let all = share(&engine);
+    let pool = engine.pool(all - 4096);
+    engine.settle();
     drop(engine);
+    let left = Engine::open(Some(most), Pages::Transparent).unwrap();
+    assert_eq!(share(&left), 4096);
     assert!(Engine::open(Some(4096), Pages::Transparent).is_err());
-    drop(pool);
-    Engine::open(Some(4096), Pages::Transparent).unwrap();
+    drop((pool, left));
+    let engine = Engine::open(Some(most), Pages::Transparent).unwrap();
+    assert_eq!(share(&engine), all);
+    drop(engine);
     // Drivers of a group divide it.
     let group = Group::new(3);
     let open = |group| Engine::open_in(group, Some(30 * MIB), Pages::Transparent);
     let all: Vec<_> = (0..4).map(|_| open(&group).unwrap()).collect();
     // The last one is a driver without buffers.
     assert!(all.iter().all(|e| e.budget().budget_bytes == 10 * MIB));
-    assert!(open(&Group::new(3)).is_err());
-    assert!(Engine::open(Some(4096), Pages::Transparent).is_err());
-    let pool = all[1].pool(4096);
-    drop(all);
-    assert!(Engine::open(Some(4096), Pages::Transparent).is_err());
-    drop(pool);
-    Engine::open(Some(4096), Pages::Transparent).unwrap();
 }
 
 #[test]

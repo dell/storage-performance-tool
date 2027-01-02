@@ -65,15 +65,15 @@ schema and expression subset. Schema visibility alone does not imply execution
 support.
 
 Local JavaScript is **trusted code**. Use a dedicated home and only run scripts
-you trust with the selected credentials and storage. QuickJS runs linear Load,
+you trust with the selected credentials and storage. QuickJS runs Load,
 CreateLoad, PreconditionLoad, ReadLoad, UpdateLoad, StatLoad, DeleteLoad, ListLoad,
 MixedLoad and NoopLoad steps, and
-[PipelineLoad and WeightedLoad](#run-several-loads-in-one-step).
-`.start()` blocks until the step finishes. Async and general
-Java class loading are unavailable. Helpers support sleep, echo and
-[a few commands for item files](#commands-of-scripts) without a shell. File helpers
-require Unix. The 51 shipped source files are checked for syntax. Only the
-supported steps execute.
+[PipelineLoad and WeightedLoad](#run-several-loads-in-one-step), one after the
+other or [at the same time](#run-steps-at-the-same-time). Promises and general
+Java class loading are unavailable. Helpers support sleep, echo,
+[a few commands for item files and other programs](#commands-of-scripts). They
+require Unix. As in v5, a script has the variables of the environment as its own.
+Groovy and Python scenarios are refused.
 
 ## Read the results of a run
 
@@ -191,6 +191,23 @@ spt.sleep(1500);
 Files have to be in the results directory of the run, and a command cannot
 read the file that it writes. A failure is an error, which ends a scenario that does
 not catch it.
+
+`java.lang.ProcessBuilder` starts any program of this host, also several at the same
+time and beside the steps:
+
+```javascript
+const program = new java.lang.ProcessBuilder("sh", "-c", "iostat -x 5 > iostat.txt").start();
+CreateLoad.config({load: {op: {limit: {count: 100000}}}}).run();
+program.destroy();
+```
+
+- A program starts in the working directory of SPT unless the script sets another,
+  has the environment of SPT, which can hold credentials, and gets no input.
+- SPT keeps up to 1 MiB each of its output and its errors. Use `redirectOutput`, or a
+  shell as above, for more. To read a line that is not complete makes the script wait.
+- At the end of the scenario, SPT stops programs that still run, with all that
+  they have started. After two seconds it kills them.
+- Scripts for `spt node` cannot start programs, and neither can those on Windows.
 
 ## Verify object integrity
 
@@ -607,6 +624,54 @@ These points differ from v5:
 - `messages.log` says how many objects each load of a pipeline got.
 - A step with a load ID whose directory already exists is refused, and so is an
   `item.output.file` with the place and the name of a result file.
+
+## Run steps at the same time
+
+In a script, `start()` begins a step and goes on. The step then runs until it has
+done its work, reaches a limit or is stopped:
+
+```js
+const { SECONDS } = java.util.concurrent.TimeUnit;
+
+const writer = CreateLoad.config({load: {op: {limit: {count: 100000}}}}).start();
+const reader = ReadLoad.config({item: {input: {file: "items.csv"}}, load: {op: {recycle: {mode: true}}}}).start();
+if (!writer.await(300, SECONDS)) print("the writer was too slow");
+reader.stop();
+```
+
+- `start()` returns once the first operations can begin, or fails with the reason
+  why they cannot.
+- `await()` waits for the end of the step. `await(n, unit)` does so for that time at
+  most, then stops the step, and says whether it ended by itself. Both fail if the step
+  has failed.
+- `stop()` and `close()` stop the step and wait until the operations under way are done,
+  for `load.op.wait.limit` seconds at most. That is no failure of the step.
+- `run()` is `start()` and `await()` in one.
+- A step without a count, size or time limit that creates new objects, or repeats those
+  of a list, runs until `stop()`, Ctrl-C or `--auto-terminate-seconds` ends it.
+- `load.step.limit.time` counts from the start of the step and ends it whether or
+  not the script waits for it.
+- When the script ends, SPT stops the steps that still run and warns about each.
+  If the script or a step that it waits for fails, the others stop too, and the run fails.
+  So does `--auto-terminate-seconds`.
+- Every step object runs once. Use `config()` again for another one.
+
+Each step has its own directory, limits, metrics and connections. The budget for RDMA
+buffers counts for each step, but SPT refuses one that finds no memory left beside the
+buffers of the others. Up to 64 steps of a script can run at the same time, and four
+in a request to `spt node`. They use different processors as long as there are
+enough. The metrics of the REST API have rows for all steps that run.
+With [workers](#run-a-distributed-step), a step that starts while others run gets worker processes
+of its own on the same hosts. They take some seconds to start, so steps that should begin
+together with workers are better loads of a [weighted step](#run-several-loads-in-one-step).
+
+These points differ from v5:
+
+- The time limit of a step also counts without an `await()`.
+- A step that fails ends the script at its `await()`, `stop()` or `close()`, and
+  the run fails at the end of the script even without them.
+- A step that is still running when the script ends stops with a warning.
+- A step object that was closed refuses to start again. v5 ignored that.
 
 ## Choose an endpoint for each request
 
@@ -1609,11 +1674,16 @@ cargo test --locked --manifest-path rust/Cargo.toml -p spt-bin --test byte_limit
 python3 rust/tests/differential/s3.py rust/target/debug/spt
 python3 rust/tests/differential/cancel.py rust/target/debug/spt
 python3 rust/tests/differential/stages.py rust/target/debug/spt
+python3 rust/tests/differential/language.py rust/target/debug/spt
 python3 rust/tests/differential/ranges.py rust/target/debug/spt
 python3 rust/tests/differential/multipart.py rust/target/debug/spt
 python3 rust/tests/differential/aws.py rust/target/debug/spt
+python3 rust/tests/examples.py rust/target/debug/spt
 python3 rust/tests/node.py rust/target/debug/spt --seconds 300
 ```
+
+`examples.py` runs each JavaScript example of this repository in a short form, or checks
+the reason for which SPT refuses it. A new example needs an entry there.
 
 For a three-worker recovery check, use Linux with pidfds, Python 3.10
 or newer, and the OpenSSH client and server installed. Run the script
@@ -1743,7 +1813,7 @@ query arguments. Matching uses the [listed names](crates/spt-core/src/redaction.
 without regard to case. Custom headers or parameters under other names
 can be visible in output. API responses also hide scenario values. Local JavaScript
 diagnostics and redirects mask verbatim credential values from the starting
-configuration and supported S3 environment variables. Trusted scripts can
+configuration and of the variables with keys for S3, AWS and the API of SPT. Trusted scripts can
 still transform values or supply literals of their own. Script output may be
 dropped if stderr stalls. Keep the result files for an authoritative record.
 Storage failures retain the first HTTP status or transport category without

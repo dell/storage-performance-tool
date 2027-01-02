@@ -17,7 +17,7 @@ use spt_api::Publisher;
 use spt_config::Config;
 use spt_core::{MOST_LOADS, OpType, StepKind};
 use spt_data::{ItemError, ItemPlan, Items, Told};
-use spt_engine::{Stop, Workload};
+use spt_engine::{Control, Stop, Workload};
 use spt_metrics::native::MetricsConfig;
 use spt_nic::pool::Group;
 use std::{
@@ -32,6 +32,7 @@ use std::{
     time::{Instant, SystemTime, UNIX_EPOCH},
 };
 
+const CUT_SHORT: &str = "the scenario stopped a LIST that selects objects before its end";
 const NO_PROGRESS: &str =
     "size-limited step completed operations without byte progress for 30 seconds";
 
@@ -358,27 +359,7 @@ impl Scenario {
     }
 
     pub fn script(&self, source: &str) -> Result<(), String> {
-        let config = if self.trusted {
-            self.base.values().clone()
-        } else {
-            self.base.redacted()
-        };
-        spt_js::execute(
-            source,
-            &config,
-            &self.home,
-            self.trusted,
-            self.cancel.clone(),
-            |load| {
-                let step = self.resolve(&load.class, &load.config, &load.appended);
-                step.and_then(|step| self.validated(&step)?.prepare_until(&self.cancel))
-                    .and_then(|step| {
-                        let result = step.execute(&self.cancel, &self.publish);
-                        result.map_err(StepError::Execution)
-                    })
-                    .map_err(|e| crate::to_script(e, &self.cancel))
-            },
-        )
+        beside::script(self, self, source)
     }
 
     pub fn step(&self, class: &str, overlay: &Value) -> Result<(), String> {
@@ -429,8 +410,10 @@ impl Scenario {
         let op = match class {
             "Load" | "MixedLoad" | "PipelineLoad" | "WeightedLoad" => None,
             "PreconditionLoad" | "CreateLoad" => Some("create"),
-            "ReadLoad" => Some("read"),
-            "UpdateLoad" => Some("update"),
+            "ReadLoad" | "ReadVerifyLoad" | "ReadRandomRangeLoad" | "ReadVerifyRandomRangeLoad" => {
+                Some("read")
+            }
+            "UpdateLoad" | "UpdateRandomRangeLoad" => Some("update"),
             "StatLoad" => Some("stat"),
             "DeleteLoad" => Some("delete"),
             "ListLoad" => Some("list"),
@@ -439,6 +422,12 @@ impl Scenario {
         };
         if let Some(name) = op {
             config.merge(&json!({"load":{"op":{"type":name}}}))?;
+        }
+        if class.contains("Verify") {
+            config.merge(&json!({"item":{"data":{"verify":true}}}))?;
+        }
+        if class.contains("RandomRange") {
+            config.merge(&json!({"item":{"data":{"ranges":{"random":1}}}}))?;
         }
         for overlay in overlays {
             config.merge(overlay)?;
@@ -716,12 +705,10 @@ impl ValidatedLoad {
         if removes && (!finite || recycle) {
             return Err("cleanup requires a finite item list without recycling".into());
         }
-        // New items never repeat.
+        // New items never repeat. A step without any limit runs until somebody
+        // stops it, but one with a limit has to reach it.
         let ends = if finite { !recycle } else { place.ended };
-        if limits.count.is_none() && limits.duration.is_none() && !ends {
-            if byte_limit.is_none() {
-                return Err("specify a count, duration, size limit or finite item input".into());
-            }
+        if byte_limit.is_some() && limits.count.is_none() && limits.duration.is_none() && !ends {
             // A real GET measures its response, independently of the nominal size.
             let generated_empty = !finite
                 && items.size() == 0
@@ -1170,17 +1157,21 @@ impl PreparedStep {
         targets.flatten()
     }
 
-    pub fn execute(self, cancel: &AtomicBool, publish: &Publisher) -> Result<(), String> {
-        self.execute_share(cancel, publish, None)
+    pub fn execute<'a>(
+        self,
+        control: impl Into<Control<'a>>,
+        publish: &Publisher,
+    ) -> Result<(), String> {
+        self.execute_share(control.into(), publish, None)
     }
 
     fn execute_share(
         self,
-        cancel: &AtomicBool,
+        control: Control,
         publish: &Publisher,
         share: Option<Share<'_>>,
     ) -> Result<(), String> {
-        if cancel.load(Relaxed) {
+        if control.cancel.load(Relaxed) {
             return Err(CANCELLED.into());
         }
         let dir = artifacts::open(&self.home, &self.id, &self.documents)?;
@@ -1198,11 +1189,11 @@ impl PreparedStep {
         let run = self.documents[0]["run"]["id"].as_i64();
         let id = self.id.clone();
         let result = if self.kind.several() {
-            self.run_several(&dir, &beside, cancel, publish, share)
+            self.run_several(&dir, &beside, control, publish, share)
         } else if self.loads[0].plan.deletes.is_some() {
-            self.run_deletes(dir.clone(), cancel, publish, share)
+            self.run_deletes(dir.clone(), control, publish, share)
         } else {
-            self.run(dir.clone(), cancel, publish, share)
+            self.run(dir.clone(), control, publish, share)
         };
         if result.is_err()
             && let Some(run) = run
@@ -1236,10 +1227,11 @@ impl PreparedStep {
     fn run(
         mut self,
         directory: PathBuf,
-        cancel: &AtomicBool,
+        control: Control,
         publish: &Publisher,
         mut share: Option<Share<'_>>,
     ) -> Result<(), String> {
+        let cancel = control.cancel;
         let kind = self.kind;
         let PreparedLoad {
             id,
@@ -1338,7 +1330,7 @@ impl PreparedStep {
             id: &id,
             evidence: evidence.as_deref(),
             limits,
-            cancel,
+            control,
         };
         let mut report = if let Some(paths) = paths.clone() {
             load.run(Arc::new(driver::paths::Bound {
@@ -1360,7 +1352,7 @@ impl PreparedStep {
         } else if step.plan.mix.is_some() {
             load.engage(Arc::new(mixed::Mixed(step.clone())))?
         } else if let Some(tables) = &step.plan.tables {
-            driver::tables::run(&step, tables, limits, cancel)?
+            driver::tables::run(&step, tables, limits, control)?
         } else {
             load.engage(step.clone())?
         };
@@ -1417,6 +1409,10 @@ impl PreparedStep {
         {
             report.error.get_or_insert(reason.into());
         }
+        if listing.is_some() && report.stop == Stop::Script {
+            // What it has found would pass for a complete selection.
+            report.error.get_or_insert(CUT_SHORT.into());
+        }
         let stalled = report.stop == Stop::NoByteProgress;
         let whole = !stalled && report.error.is_none() && reconciled;
         if kind != StepKind::Precondition {
@@ -1469,7 +1465,9 @@ impl PreparedStep {
                 .map_err(|_| "cannot write byte progress failure evidence")?;
         }
         // No objects can be the right answer of a listing.
-        let nothing = step.plan.items.is_empty() || (found.is_some() && totals.accepted > 0);
+        let nothing = step.plan.items.is_empty()
+            || (found.is_some() && totals.accepted > 0)
+            || report.is_cut_short();
         drop(step);
         let verdict = Verdict {
             cancelled,
@@ -1493,7 +1491,7 @@ struct Alone<'a> {
     id: &'a str,
     evidence: Option<&'a integrity::Evidence>,
     limits: spt_engine::Limits,
-    cancel: &'a AtomicBool,
+    control: Control<'a>,
 }
 
 impl Alone<'_> {
@@ -1520,15 +1518,15 @@ impl Alone<'_> {
             id,
             evidence,
             limits,
-            cancel,
+            control,
         } = self;
         if step.plan.split.is_some() {
             let identity = evidence.map(integrity::Evidence::identity);
-            return split::run(step, work, id, identity, limits, cancel, 0);
+            return split::run(step, work, id, identity, limits, control);
         }
         if step.plan.ranges.is_some() {
             let work = ranges::Ranged(work, step.plan.clone());
-            return by_bucket::run(step, Arc::new(work), limits, cancel, 0);
+            return by_bucket::run(step, Arc::new(work), limits, control);
         }
         if step.plan.shards.is_some() {
             let work = listing::lanes::Listed {
@@ -1537,9 +1535,9 @@ impl Alone<'_> {
                 id: id.to_owned(),
                 started: Instant::now(),
             };
-            return by_bucket::run(step, Arc::new(work), limits, cancel, 0);
+            return by_bucket::run(step, Arc::new(work), limits, control);
         }
-        by_bucket::run(step, work, limits, cancel, 0)
+        by_bucket::run(step, work, limits, control)
     }
 }
 
@@ -1610,6 +1608,7 @@ fn unreconciled(cancelled: bool) -> &'static str {
     }
 }
 
+pub mod beside;
 mod counted;
 mod deletes;
 pub mod distributed;

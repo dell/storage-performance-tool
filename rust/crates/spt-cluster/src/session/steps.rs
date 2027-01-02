@@ -4,9 +4,9 @@ mod files;
 mod transfer;
 pub use files::Finished;
 
-use super::wire::{Phase, StepReply, StepRequest, step_request::Action};
+use super::wire::{Enough, Phase, StepReply, StepRequest, step_request::Action};
 use crate::inventory::Inventory;
-use spt_core::StepKind;
+use spt_core::{Leave, Signals, StepKind};
 use std::time::{Duration, Instant};
 use std::{
     sync::{
@@ -53,6 +53,9 @@ pub struct StepInput {
     pub kind: StepKind,
     /// One, unless the step has several.
     pub loads: Vec<LoadInput>,
+    /// How many threads the steps at the same time have on the first
+    /// processors of each participant.
+    pub taken: usize,
 }
 
 impl StepInput {
@@ -80,6 +83,7 @@ struct Report {
     cut: std::sync::Mutex<Vec<u8>>,
     details: std::sync::Mutex<Option<Box<Details>>>,
     enough: AtomicBool,
+    signals: Signals,
 }
 
 impl Progress {
@@ -98,6 +102,11 @@ impl Progress {
     /// Whether the controller wants the step to end like at its own limit.
     pub fn is_enough(&self) -> bool {
         self.0.enough.load(Ordering::Relaxed)
+    }
+
+    /// What the scenario of the controller wants.
+    pub fn signals(&self) -> &Signals {
+        &self.0.signals
     }
 
     fn take(&self) -> Vec<u8> {
@@ -304,9 +313,11 @@ impl Steps {
                         (Phase::Inspected, None)
                     })
                 }
-                Some(Action::Enough(_)) if step == ordinal => {
-                    if let Some(progress) = &progress {
-                        progress.0.enough.store(true, Ordering::Relaxed);
+                Some(Action::Enough(Enough { scenario })) if step == ordinal => {
+                    match &progress {
+                        Some(progress) if scenario => progress.signals().end(Leave::Stopped),
+                        Some(progress) => progress.0.enough.store(true, Ordering::Relaxed),
+                        None => {}
                     }
                     state.is_started().then(|| (state.phase(), None))
                 }

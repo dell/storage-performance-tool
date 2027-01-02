@@ -8,7 +8,7 @@ use crate::driver::{
 };
 use serde_json::{Value, json};
 use spt_core::WorkerFile;
-use spt_engine::Report;
+use spt_engine::{Report, Stop};
 use spt_metrics::native::{BUCKETS_STEADY, BUCKETS_TOTAL, BucketNotes, BucketSource, Rows};
 use spt_results::{ENGINES, INDEX, PARAMS};
 use std::{
@@ -262,6 +262,9 @@ fn custody(report: &Report, listed: Option<u64>, parts: Option<split::Requests>)
     custody
 }
 
+/// In the log of a step that did not come to its own end.
+pub(crate) const CUT_SHORT: &str = "the scenario stopped this step before the end of its work";
+
 /// Account for the operations of a step. `report` is that of all its loads.
 pub(crate) fn finish(
     dir: &Path,
@@ -270,6 +273,9 @@ pub(crate) fn finish(
     report: &Report,
     found: Option<Found>,
 ) -> io::Result<()> {
+    if report.stop == Stop::Script {
+        note(dir, id, &[("INFO", CUT_SHORT.into())])?;
+    }
     let run = &loads[0].redacted["run"]["id"];
     let c = report.totals;
     let terminal = c.is_terminally_reconciled() && report.error.is_none();

@@ -23,8 +23,9 @@ async fn expired_bucket_setup_closes_the_session_and_marks_missing_paths() {
             .prepare(&spt_bin::build(), &cancel)
             .unwrap();
         let publish: spt_api::Publisher = Arc::new(|_| panic!("unexpected metrics"));
+        let signals = Default::default();
         let (result, _pending) = tokio::join!(
-            collection.observe(&mut fleet, inputs, cancel, &publish),
+            collection.observe(&mut fleet, inputs, cancel, &signals, &publish),
             async {
                 let mut socket = BufReader::new(listener.accept().await.unwrap().0);
                 let mut line = String::new();
@@ -84,7 +85,7 @@ async fn idle_cleanup_still_checks_each_selected_interface() {
                 .prepare(&spt_bin::build(), &cancel)
                 .unwrap();
             let result = collection
-                .observe(&mut fleet, inputs, cancel, &publish)
+                .observe(&mut fleet, inputs, cancel, &Default::default(), &publish)
                 .await;
             fleet.close().await.unwrap();
             if bad {

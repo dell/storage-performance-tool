@@ -1,5 +1,6 @@
-//! Synchronous SPT scenarios. Each execution owns one bounded QuickJS runtime.
-//! Only the engine callback can perform storage work. It must validate the merged
+//! SPT scenarios. Each execution owns one QuickJS runtime. A script runs on one
+//! thread, and only its steps can run at the same time. Only the engine behind
+//! [Steps] can perform storage work. It must validate the merged
 //! configuration (including file paths, credentials and endpoints) at its trust
 //! boundary and observe the same cancellation flag during long-running steps.
 
@@ -31,7 +32,32 @@ const SCRIPT_TIME: Duration = Duration::from_secs(5);
 const MAX_STEPS: usize = 10_000;
 const MAX_DIAGNOSTIC: usize = 2048;
 
-type Step<'a> = dyn FnMut(Load) -> Result<(), String> + 'a;
+/// What runs the steps of a script. It is called on the thread that executes
+/// the script. A failure ends the scenario, even if JavaScript catches it.
+pub trait Steps {
+    /// Run a step to its end.
+    fn run(&mut self, load: Load) -> Result<(), String>;
+    /// Start a step beside the others, and return its number.
+    fn start(&mut self, load: Load) -> Result<usize, String>;
+    /// Wait for the end of a started step, but not longer than `most`. False if
+    /// it had to be stopped then.
+    fn wait(&mut self, step: usize, most: Option<Duration>) -> Result<bool, String>;
+}
+
+/// It can only run one step after the other.
+impl<F: FnMut(Load) -> Result<(), String>> Steps for F {
+    fn run(&mut self, load: Load) -> Result<(), String> {
+        self(load)
+    }
+
+    fn start(&mut self, _: Load) -> Result<usize, String> {
+        Err("steps cannot run at the same time here".into())
+    }
+
+    fn wait(&mut self, _: usize, _: Option<Duration>) -> Result<bool, String> {
+        Ok(true)
+    }
+}
 
 /// A step as a script has put it together.
 #[derive(Clone, Debug, PartialEq)]
@@ -54,7 +80,7 @@ pub trait ScenarioRuntime {
         home: &Path,
         trusted: bool,
         cancel: Arc<AtomicBool>,
-        on_step: &mut Step<'_>,
+        steps: &mut dyn Steps,
     ) -> Result<(), String>;
 }
 
@@ -77,12 +103,12 @@ pub fn validate(source: &str) -> Result<(), String> {
     QuickJs.validate(source)
 }
 
-/// Calls `on_step` on the caller's thread with each load. The engine applies
-/// class defaults before its configuration. A callback failure terminates the
-/// scenario even if JavaScript catches the exception.
+/// Runs a script and its `steps`. The engine applies class defaults before the
+/// configuration of a step. It ends the steps that are left at the end.
 ///
 /// Set `trusted` only for explicitly trusted local scripts with a dedicated
-/// scenario home. It enables the environment allowlist and local command helpers.
+/// scenario home. It enables the environment, the helpers for files
+/// and programs of the host, and has no limits for long scenarios.
 /// Node requests must always pass false, even on loopback.
 pub fn execute(
     source: &str,
@@ -90,9 +116,9 @@ pub fn execute(
     home: &Path,
     trusted: bool,
     cancel: Arc<AtomicBool>,
-    mut on_step: impl FnMut(Load) -> Result<(), String>,
+    mut steps: impl Steps,
 ) -> Result<(), String> {
-    QuickJs.execute(source, config, home, trusted, cancel, &mut on_step)
+    QuickJs.execute(source, config, home, trusted, cancel, &mut steps)
 }
 
 /// The error of a script that its caller has cancelled between two steps.
@@ -100,11 +126,14 @@ pub const CANCELLED: &str = "scenario cancelled";
 
 struct Budget {
     cancel: Arc<AtomicBool>,
+    trusted: bool,
+    /// Until then the script has to end or to call the host.
     deadline: Cell<Instant>,
     stopped: Cell<bool>,
     asynchronous: Cell<bool>,
     steps: Cell<usize>,
     sleep_left: Cell<Duration>,
+    programs: helpers::Programs,
 }
 
 impl Budget {
@@ -114,7 +143,7 @@ impl Budget {
         } else if Instant::now() >= self.deadline.get() {
             Err("JavaScript execution time limit exceeded")
         } else if self.asynchronous.get() {
-            Err("asynchronous scenarios are unsupported")
+            Err(ASYNCHRONOUS)
         } else if self.stopped.get() {
             Err("scenario stopped")
         } else {
@@ -122,9 +151,21 @@ impl Budget {
         }
     }
 
-    /// The time of a helper is not that of the script.
+    /// The time of a helper is not that of the script. A local one only has to
+    /// show that it goes on.
     fn excuse(&self, since: Instant) {
-        self.deadline.set(self.deadline.get() + since.elapsed());
+        self.deadline.set(match self.trusted {
+            true => Instant::now() + SCRIPT_TIME,
+            false => self.deadline.get() + since.elapsed(),
+        });
+    }
+
+    /// A trusted script waits for something else than itself.
+    #[cfg(unix)]
+    fn idle(&self) -> Result<(), &'static str> {
+        self.check()?;
+        self.excuse(Instant::now());
+        Ok(())
     }
 
     fn sleep(&self, millis: f64) -> Result<(), &'static str> {
@@ -136,11 +177,15 @@ impl Budget {
                 .checked_sub(duration)
                 .ok_or("scenario sleep limit exceeded")?,
         );
+        let start = Instant::now();
         self.deadline.set(self.deadline.get() + duration);
-        let until = Instant::now() + duration;
+        let until = start + duration;
         while let Some(left) = until.checked_duration_since(Instant::now()) {
             self.check()?;
             thread::sleep(left.min(Duration::from_millis(10)));
+        }
+        if self.trusted {
+            self.excuse(start);
         }
         self.check()
     }
@@ -153,22 +198,27 @@ fn pause(millis: f64) -> Result<Duration, &'static str> {
 /// A node request may sleep only so long. Nobody limits a local script.
 const REMOTE_SLEEP: Duration = Duration::from_secs(120);
 
+const ASYNCHRONOUS: &str = "asynchronous scenarios are unsupported. \
+                            Use start() and await() of a step";
+
 fn runtime(
     source: &str,
     cancel: Arc<AtomicBool>,
     script_time: Duration,
-    sleep: Duration,
+    trusted: bool,
 ) -> Result<(Context, Rc<Budget>), String> {
     if source.len() > MAX_SOURCE {
         return Err("JavaScript scenario exceeds 1 MiB".into());
     }
     let budget = Rc::new(Budget {
         cancel,
+        trusted,
         deadline: Cell::new(Instant::now() + script_time),
         stopped: Cell::new(false),
         asynchronous: Cell::new(false),
         steps: Cell::new(0),
-        sleep_left: Cell::new(sleep),
+        sleep_left: Cell::new(if trusted { Duration::MAX } else { REMOTE_SLEEP }),
+        programs: Default::default(),
     });
     budget.check()?;
     let rt = Runtime::new().map_err(|e| e.to_string())?;
@@ -188,7 +238,7 @@ fn runtime(
 
 impl ScenarioRuntime for QuickJs {
     fn validate(&self, source: &str) -> Result<(), String> {
-        let (context, _) = runtime(source, Arc::default(), SCRIPT_TIME, REMOTE_SLEEP)?;
+        let (context, _) = runtime(source, Arc::default(), SCRIPT_TIME, false)?;
         context.with(|ctx| {
             let mut input = source.as_bytes().to_vec();
             input.push(0);
@@ -222,7 +272,7 @@ impl ScenarioRuntime for QuickJs {
         home: &Path,
         trusted: bool,
         cancel: Arc<AtomicBool>,
-        on_step: &mut Step<'_>,
+        steps: &mut dyn Steps,
     ) -> Result<(), String> {
         // Its files can be named from any directory.
         let home = match trusted {
@@ -233,21 +283,26 @@ impl ScenarioRuntime for QuickJs {
         // with the caller so the engine can borrow local state without unsafe
         // lifetime extension, Send bounds or queuing steps ahead of execution.
         thread::scope(|scope| {
-            let (steps, requests) = mpsc::sync_channel::<Request>(0);
+            let (engine, requests) = mpsc::sync_channel::<Request>(0);
             let worker = thread::Builder::new()
                 .name("spt-js".into())
                 .spawn_scoped(scope, move || {
-                    let sleep = if trusted { Duration::MAX } else { REMOTE_SLEEP };
-                    let (context, budget) = runtime(source, cancel, SCRIPT_TIME, sleep)?;
-                    run(&context, budget, source, config, home, trusted, steps)
+                    let (context, budget) = runtime(source, cancel, SCRIPT_TIME, trusted)?;
+                    run(&context, budget, source, config, home, engine)
                 })
                 .map_err(|e| format!("cannot start scenario runtime: {e}"))?;
             let mut result = Ok(());
-            for request in requests {
+            for Request { ask, reply } in requests {
+                let mut answer = None;
                 if result.is_ok() {
-                    result = on_step(request.load);
+                    let done = match ask {
+                        Ask::Run(load) => steps.run(load).map(|()| 0),
+                        Ask::Start(load) => steps.start(load),
+                        Ask::Wait(step, most) => steps.wait(step, most).map(usize::from),
+                    };
+                    result = done.map(|number| answer = Some(number));
                 }
-                let _ = request.reply.send(result.is_ok());
+                let _ = reply.send(answer);
             }
             let script = worker.join().map_err(|_| "JavaScript runtime failed")?;
             // Mask before truncating so a credential spanning the cut cannot
@@ -261,68 +316,67 @@ impl ScenarioRuntime for QuickJs {
     }
 }
 
-struct Request {
-    load: Load,
-    reply: mpsc::SyncSender<bool>,
+enum Ask {
+    Run(Load),
+    Start(Load),
+    Wait(usize, Option<Duration>),
 }
 
-fn dispatch(
-    budget: &Budget,
-    steps: &mpsc::SyncSender<Request>,
-    class: String,
-    json: String,
-) -> Result<(), &'static str> {
-    budget.check()?;
-    if !matches!(
-        class.as_str(),
-        "Load"
-            | "CreateLoad"
-            | "PreconditionLoad"
-            | "ReadLoad"
-            | "UpdateLoad"
-            | "StatLoad"
-            | "DeleteLoad"
-            | "ListLoad"
-            | "NoopLoad"
-            | "MixedLoad"
-            | "PipelineLoad"
-            | "WeightedLoad"
-    ) {
-        return Err("unsupported load class in the linear runtime");
-    }
-    if json.len() > MAX_SOURCE {
-        return Err("scenario configuration exceeds 1 MiB");
-    }
-    let (config, appended): (Vec<Value>, Vec<Value>) =
-        serde_json::from_str(&json).map_err(|_| "invalid scenario configuration")?;
-    if !config.iter().chain(&appended).all(Value::is_object) {
-        return Err("expected a configuration object");
-    }
-    if budget.steps.get() >= MAX_STEPS {
-        budget.stopped.set(true);
-        return Err("scenario step limit exceeded");
-    }
-    budget.steps.set(budget.steps.get() + 1);
-    let (reply, result) = mpsc::sync_channel(0);
-    budget.check()?;
-    let start = Instant::now();
-    if steps
-        .send(Request {
-            load: Load {
-                class,
-                config,
-                appended,
-            },
-            reply,
+struct Request {
+    ask: Ask,
+    /// A number, unless something has failed.
+    reply: mpsc::SyncSender<Option<usize>>,
+}
+
+/// What a script can do with its steps.
+struct Engine {
+    budget: Rc<Budget>,
+    asks: mpsc::SyncSender<Request>,
+}
+
+impl Engine {
+    fn load(&self, class: String, json: String) -> Result<Load, &'static str> {
+        self.budget.check()?;
+        if json.len() > MAX_SOURCE {
+            return Err("scenario configuration exceeds 1 MiB");
+        }
+        let (config, appended): (Vec<Value>, Vec<Value>) =
+            serde_json::from_str(&json).map_err(|_| "invalid scenario configuration")?;
+        if !config.iter().chain(&appended).all(Value::is_object) {
+            return Err("expected a configuration object");
+        }
+        let steps = &self.budget.steps;
+        if steps.get() >= MAX_STEPS && !self.budget.trusted {
+            self.budget.stopped.set(true);
+            return Err("scenario step limit exceeded");
+        }
+        steps.set(steps.get() + 1);
+        Ok(Load {
+            class,
+            config,
+            appended,
         })
-        .is_err()
-        || result.recv() != Ok(true)
-    {
-        budget.stopped.set(true);
-        return Err("load step failed");
     }
-    budget.excuse(start);
-    budget.check()
+
+    fn ask(&self, ask: Ask) -> Result<usize, &'static str> {
+        self.budget.check()?;
+        let (reply, answer) = mpsc::sync_channel(0);
+        let start = Instant::now();
+        let sent = self.asks.send(Request { ask, reply });
+        let Some(number) = sent.ok().and_then(|()| answer.recv().ok().flatten()) else {
+            self.budget.stopped.set(true);
+            return Err("load step failed");
+        };
+        self.budget.excuse(start);
+        self.budget.check()?;
+        Ok(number)
+    }
+}
+
+/// A time of a script in milliseconds. A negative one is no limit.
+fn limit(millis: f64) -> Option<Duration> {
+    // It can be more than a duration holds.
+    (millis >= 0.).then(|| pause(millis).unwrap_or(Duration::MAX))
 }
 
 fn run(
@@ -331,24 +385,33 @@ fn run(
     source: &str,
     config: &Value,
     home: &Path,
-    trusted: bool,
-    steps: mpsc::SyncSender<Request>,
+    asks: mpsc::SyncSender<Request>,
 ) -> Result<(), String> {
+    let engine = Rc::new(Engine {
+        budget: budget.clone(),
+        asks,
+    });
     let result = context.with(|ctx| {
         let eval = || -> rquickjs::Result<()> {
             let host = Object::new(ctx.clone())?;
-            let control = budget.clone();
-            host.set(
-                "step",
-                Function::new(
-                    ctx.clone(),
-                    move |ctx: Ctx<'_>, class: String, json: String| {
-                        dispatch(&control, &steps, class, json)
-                            .map_err(|e| Exception::throw_type(&ctx, e))
-                    },
-                )?,
-            )?;
-            helpers::install(&ctx, &host, budget.clone(), home, trusted, config)?;
+            for (name, ask) in [("step", Ask::Run as fn(Load) -> Ask), ("start", Ask::Start)] {
+                let engine = engine.clone();
+                let step = move |ctx: Ctx<'_>, class: String, json: String| {
+                    let load = engine.load(class, json);
+                    let done = load.and_then(|load| engine.ask(ask(load)));
+                    done.map_err(|e| Exception::throw_type(&ctx, e))
+                };
+                host.set(name, Function::new(ctx.clone(), step)?)?;
+            }
+            let engine = engine.clone();
+            let wait = move |ctx: Ctx<'_>, step: usize, millis: f64| {
+                let ended = engine.ask(Ask::Wait(step, limit(millis)));
+                ended
+                    .map(|ended| ended != 0)
+                    .map_err(|e| Exception::throw_type(&ctx, e))
+            };
+            host.set("wait", Function::new(ctx.clone(), wait)?)?;
+            helpers::install(&ctx, &host, budget.clone(), home, config)?;
             evaluate(&ctx, host, source)
         };
         eval().map_err(|e| {
@@ -357,6 +420,7 @@ fn run(
             diagnostic(&ctx, e)
         })
     });
+    budget.programs.end_all();
     finish(context, &budget, result)
 }
 
@@ -378,7 +442,7 @@ fn finish(context: &Context, budget: &Budget, result: Result<(), String>) -> Res
         return Err("JavaScript execution time limit exceeded".into());
     }
     if budget.asynchronous.get() || context.runtime().is_job_pending() {
-        return Err("asynchronous scenarios are unsupported".into());
+        return Err(ASYNCHRONOUS.into());
     }
     result?;
     budget.check().map_err(String::from)
@@ -403,23 +467,10 @@ mod tests {
     #[test]
     fn interrupts_without_cancellation() {
         let source = "while (true) {}";
-        let (context, budget) = runtime(
-            source,
-            Arc::default(),
-            Duration::from_millis(50),
-            REMOTE_SLEEP,
-        )
-        .unwrap();
+        let (context, budget) =
+            runtime(source, Arc::default(), Duration::from_millis(50), false).unwrap();
         let (tx, _rx) = mpsc::sync_channel(0);
-        let result = run(
-            &context,
-            budget,
-            source,
-            &Value::Null,
-            Path::new("."),
-            false,
-            tx,
-        );
+        let result = run(&context, budget, source, &Value::Null, Path::new("."), tx);
         assert!(result.unwrap_err().contains("time limit"));
     }
 }

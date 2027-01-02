@@ -161,6 +161,29 @@ def exercise(node, home, seconds, fleet=False, preflight=False):
                         == data["accepted"]
                     )
 
+            def together():
+                """Several steps of one script, which are all seen."""
+                source = """
+                    const step = id => Load.config({load: {step: {id}}});
+                    const one = step("beside-1").start();
+                    step("beside-2").config({load: {op: {limit: {count: 9}}}}).run();
+                    step("beside-3").start().await();"""
+                tag = request("/run", "POST", {"scenario": source}, expected=202)
+                until = time.monotonic() + 30
+                while {row.get("step_id") for row in request("/metrics/json")} != {"beside-1", "beside-3"}:
+                    assert request("/status")["state"] == "RUNNING" and time.monotonic() < until
+                    time.sleep(0.02)
+                request("/run", "DELETE", headers={"If-Match": tag})
+                wait_for("STOPPED", 15)
+                for name, stop in (("beside-1", "Cancelled"), ("beside-2", "Exhausted"), ("beside-3", "Cancelled")):
+                    data = json.loads((home / "log" / name / "custody.json").read_bytes())
+                    assert data["stop"] == stop and data["terminally_reconciled"], (name, data)
+                # A request can have only so many.
+                source = 'for (const id of "abcde") Load.config({load: {step: {id: "many-" + id}}}).start();'
+                request("/run", "POST", {"scenario": source}, expected=202)
+                wait_for("FAILED", 60)
+                assert not (home / "log" / "many-e").exists() and (home / "log" / "many-d" / "custody.json").exists()
+
             request(
                 "/status", headers={"Authorization": "Bearer invalid"}, expected=401
             )
@@ -221,6 +244,7 @@ def exercise(node, home, seconds, fleet=False, preflight=False):
                 launch("fleet-restart", 17)
                 wait_for("COMPLETED", 15)
                 evidence("fleet-restart", 17)
+                together()
                 request("/shutdown", "POST", expected=202)
                 assert worker.wait(timeout=5) == 0
                 assert "private-marker" not in worker.stderr.read()
@@ -268,6 +292,7 @@ def exercise(node, home, seconds, fleet=False, preflight=False):
                     loaded[-1],
                 )
                 assert max(loaded[half:]) - max(loaded[:half]) < 8 * 1024
+            together()
             request("/shutdown", "POST", expected=202)
             assert worker.wait(timeout=5) == 0
             assert "private-marker" not in worker.stderr.read()

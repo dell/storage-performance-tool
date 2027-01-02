@@ -579,7 +579,7 @@ async fn a_step_looks_for_its_objects_only_once_and_before_it_starts() {
         client.prepare(1, input(false)).await.unwrap();
         until(&mut client, 1, Phase::Prepared).await;
         if early {
-            assert!(client.enough(1).await.is_err());
+            assert!(client.enough(1, false).await.is_err());
         } else {
             client.validate(1).await.unwrap();
             until(&mut client, 1, Phase::Prepared).await;

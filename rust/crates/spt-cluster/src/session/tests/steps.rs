@@ -34,6 +34,7 @@ fn input(with_inventory: bool) -> StepInput {
             inventory,
             ..LoadInput::new(base.for_participant(&[]))
         }],
+        taken: 0,
     }
 }
 
@@ -455,7 +456,17 @@ async fn several_loads_arrive_with_their_own_settings_and_lists() {
             load
         });
         let loads = loads.collect();
-        client.prepare(1, StepInput { kind, loads }).await.unwrap();
+        client
+            .prepare(
+                1,
+                StepInput {
+                    kind,
+                    loads,
+                    taken: 0,
+                },
+            )
+            .await
+            .unwrap();
         until(&mut client, 1, Phase::Prepared).await;
         client.cancel().await.unwrap();
         assert_eq!(exit.await.unwrap().unwrap(), Stop::Cancelled);
@@ -476,7 +487,19 @@ async fn a_kind_of_step_limits_its_loads_and_their_lists() {
         (StepKind::Pipeline, vec![listed(), listed()]),
     ] {
         let (pipe, mut client, exit) = session(LONG, Arc::default()).await;
-        assert!(client.prepare(1, StepInput { kind, loads }).await.is_err());
+        assert!(
+            client
+                .prepare(
+                    1,
+                    StepInput {
+                        kind,
+                        loads,
+                        taken: 0
+                    }
+                )
+                .await
+                .is_err()
+        );
         drop(pipe);
         assert!(timeout(LONG, exit).await.unwrap().unwrap().is_err());
     }

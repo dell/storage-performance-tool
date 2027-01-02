@@ -85,7 +85,7 @@ pub mod step_request {
         /// End the step as a limit of its own would. Unlike Halt, this is no
         /// failure, and what follows the last operation still happens.
         #[prost(message, tag = "15")]
-        Enough(super::Empty),
+        Enough(super::Enough),
         /// After the Setup of all participants and before Validate: change what the
         /// step may change on its targets.
         #[prost(message, tag = "16")]
@@ -113,6 +113,13 @@ pub struct Setup {
     #[prost(bool, tag = "1")]
     pub provision: bool,
 }
+/// Whether the scenario stops the step, and not its budget.
+#[allow(clippy::all)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct Enough {
+    #[prost(bool, tag = "1")]
+    pub scenario: bool,
+}
 #[allow(clippy::all)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct Begin {
@@ -121,6 +128,10 @@ pub struct Begin {
     /// One, unless the step is a pipeline or weighted.
     #[prost(message, repeated, tag = "2")]
     pub loads: ::prost::alloc::vec::Vec<Load>,
+    /// How many threads the other steps have that run at the same time. They are
+    /// on the first processors.
+    #[prost(uint32, tag = "3")]
+    pub taken: u32,
 }
 #[allow(clippy::all)]
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]

@@ -2,7 +2,7 @@ use super::{LoadInput, StepInput};
 use crate::inventory::{CHUNK_BYTES, Description, Inventory, Receiver};
 use crate::session::{
     Controller, Phase,
-    wire::{self, Begin, Chunk, Empty, step_request::Action},
+    wire::{self, Begin, Chunk, Empty, Enough, step_request::Action},
 };
 use spt_config::{Config, PARTICIPANT_BYTES};
 use spt_core::StepKind;
@@ -11,6 +11,7 @@ use std::io::Read;
 pub(super) struct Transfer {
     kind: StepKind,
     loads: Vec<Incoming>,
+    taken: usize,
 }
 
 /// A load on its way. The parts come in the order of the fields.
@@ -100,6 +101,7 @@ impl Transfer {
         Some(Self {
             kind,
             loads: loads.collect::<Option<_>>()?,
+            taken: begin.taken as usize,
         })
     }
 
@@ -137,6 +139,7 @@ impl Transfer {
         Some(StepInput {
             kind: self.kind,
             loads: loads.collect::<Option<_>>()?,
+            taken: self.taken,
         })
     }
 }
@@ -194,6 +197,7 @@ impl Controller {
             Action::Begin(Begin {
                 kind: kind.into(),
                 loads,
+                taken: input.taken.try_into().unwrap_or(u32::MAX),
             }),
             Phase::Receiving,
         )
@@ -316,9 +320,10 @@ impl Controller {
             .await
     }
 
-    /// End the step as its own limit would.
-    pub(crate) async fn enough(&mut self, step: u64) -> Result<(), &'static str> {
-        self.expect_started(step, Action::Enough(Empty {})).await
+    /// End the step as its own limit would, or as the `scenario` wants.
+    pub(crate) async fn enough(&mut self, step: u64, scenario: bool) -> Result<(), &'static str> {
+        let enough = Enough { scenario };
+        self.expect_started(step, Action::Enough(enough)).await
     }
 
     /// Request step drain while retaining the session for evidence collection.
