@@ -614,7 +614,7 @@ def what_has_no_answer_in_time_stays_open(run, work):
         assert states["stop_orphaned", "false"] == 1 and len(r.open()) == 1, (states, r.open())
         # Neither has one that is not dropped in time, whose object has failed or was cut all the same.
         for bad, state in ((2, "failed_orphaned"), (0, "stop_orphaned")):
-            slow = drawn_out()
+            slow = drawn_out(lambda number, _: number >= 4)
             def stuck(kind, n, path, part):
                 if kind == "ABORT":
                     time.sleep(4)

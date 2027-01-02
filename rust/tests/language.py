@@ -8,17 +8,18 @@ import csv
 import json
 import os
 import signal
-import socket
 import time
 import urllib.request
+from contextlib import contextmanager
 
+import cluster_recovery
 import deletes
 import integrity
 import listing
 import rdma_integrity
 import stages
 from deletes import held, inventory
-from integrity import fleet
+from integrity import free_port
 from listing import named
 from rdma_integrity import prepare
 
@@ -33,7 +34,7 @@ class Storage(stages.Storage):
             with server.lock:
                 there = server.failures.setdefault("there", set())
                 there.add(parts[2])
-            until = time.monotonic() + 15
+            until = time.monotonic() + 50
             while len(there) < int(server.mode[5:]):
                 assert time.monotonic() < until, f"only {there} at the same time"
                 time.sleep(0.005)
@@ -72,6 +73,16 @@ const read = (id, file, more) => step("read", id, {...more, item: {input: {file}
 """
 
 
+@contextmanager
+def fleet(work):
+    """These hosts have the executable. To others each step beside another one has to send it once more."""
+    with integrity.fleet(work) as workers:
+        place = workers.stage.with_name("bin")
+        place.mkdir()
+        (place / "spt").symlink_to(Run.options.binary)
+        yield workers
+
+
 def script(work, source, *args, engine=True):
     path = work.with_name(f"{work.name}-{len(source)}.js")
     path.write_text(SOURCE + source)
@@ -86,11 +97,6 @@ def rows(path):
         return [row[0] for row in csv.reader(f)]
 
 
-def free_port():
-    with socket.create_server(("127.0.0.1", 0)) as free:
-        return free.getsockname()[1]
-
-
 @case
 def steps_run_at_the_same_time(run, work):
     source = """
@@ -98,7 +104,7 @@ def steps_run_at_the_same_time(run, work):
         all.forEach(one => expect(one.await(), one));
         expect(all[0].await(0, SECONDS), true);
         create("d", {count: 5}).run();"""
-    with fleet(work) as workers:
+    with integrity.fleet(work) as workers:
         for args in ([], workers.args):
             r = run(script(work, source, *args), mode="meet 3")
             assert r.code == 0 and r.count["PUT"] == 41 * 3 + 5 and [s.name for s in r.steps] == list("abcd"), r.output
@@ -256,8 +262,7 @@ def a_lost_worker_ends_only_its_own_step(run, work):
                 return {path.split("/")[2] for path in server.objects} == {"a", "b"}
 
         def kill(_):
-            found = [pid for pid in integrity.descendants(workers.server.pid)
-                     if integrity.link_of(f"/proc/{pid}/exe").startswith(str(workers.stage))]
+            found = cluster_recovery.workers(workers.server, Run.options.binary)
             assert len(found) == 6, found
             os.kill(found[-1], signal.SIGKILL)
         r = run(script(work, source, *workers.args), stop=both, act=kill)

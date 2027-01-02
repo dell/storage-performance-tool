@@ -15,7 +15,7 @@ import urllib.request
 
 import integrity
 import mixed
-from integrity import SECRET, fleet
+from integrity import SECRET, fleet, free_port
 
 CASES = {}
 LINE = re.compile(r"\[\d{4}-\d\d-\d\d \d\d:\d\d:\d\d\] (.*)")
@@ -57,12 +57,6 @@ def storage(objects=(), handler=integrity.Storage):
             server.shutdown()
             thread.join()
     assert server.failure is None, server.failure
-
-
-def port():
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
 
 
 @case
@@ -127,7 +121,7 @@ def a_trace_has_everything_that_was_printed(run, work):
 def a_run_serves_its_measurements(run, work):
     with fleet(work, 2) as workers:
         for more in ([], workers.args):
-            free = port()
+            free = free_port()
             r = run(["run", "mock", "-d", "6s" if more else "3s", "--headless", f"--api-port={free}", "--label=seen", *more])
             until = time.monotonic() + 20
             rows = []

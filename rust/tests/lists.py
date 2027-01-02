@@ -13,7 +13,7 @@ import urllib.request
 
 import integrity
 import listing
-from integrity import fleet
+from integrity import fleet, free_port
 from listing import named
 
 
@@ -80,9 +80,7 @@ def shards(run, work, *args, **settings):
     """What the last metrics of a step say about them. The script goes on for a while, and so do its metrics."""
     path = work.with_suffix(".js")
     path.write_text("ListLoad.run();\njava.lang.Thread.sleep(20000);\n")
-    with socket.create_server(("127.0.0.1", 0)) as free:
-        port = free.getsockname()[1]
-    last = []
+    port, last = free_port(), []
 
     def is_over(server):
         try:

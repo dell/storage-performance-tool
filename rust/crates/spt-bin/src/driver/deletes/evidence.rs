@@ -19,6 +19,7 @@ use std::{
     ops::Range,
     path::{Path, PathBuf},
     sync::Mutex,
+    time::Duration,
 };
 
 /// The list of the objects, which the step keeps.
@@ -102,30 +103,31 @@ pub(crate) struct Part<'a> {
     pub tally: Tally,
     /// Why it sent no more requests, if it sent any.
     pub stop: Option<Stop>,
+    /// From its first request until the end of the last one.
+    pub worked: Option<Duration>,
     /// It has looked for all its objects after the deletes.
     pub looked: bool,
 }
 
 impl Part<'_> {
     /// Whether it had no object left for another request before its time was
-    /// over. If a stop was `early`, and came while the last requests waited for
-    /// their answers, it is not the reason why the objects did not last.
-    pub fn ran_dry(&self, early: bool) -> bool {
-        match self.stop {
-            Some(Stop::Exhausted) => true,
-            Some(Stop::Cancelled) => early && self.has_answers_to_all(),
-            _ => false,
-        }
-    }
-
-    fn has_answers_to_all(&self) -> bool {
+    /// over. If a stop came while the last requests waited for their answers,
+    /// and these still came in that time, the stop is not the reason.
+    pub fn ran_dry(&self, cancelled: bool, time: Option<Duration>) -> bool {
         let Tally {
             full,
             partial,
             failed,
             ..
         } = self.tally;
-        full + partial + failed == self.batches.len()
+        let early = self.worked.zip(time).is_none_or(|(a, b)| a < b);
+        match self.stop {
+            Some(Stop::Exhausted) => true,
+            Some(Stop::Cancelled) if cancelled && early => {
+                full + partial + failed == self.batches.len()
+            }
+            _ => false,
+        }
     }
 
     fn visit(

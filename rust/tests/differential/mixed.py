@@ -223,6 +223,8 @@ class Pair(verification.Pair):
             found[f"{name} header"] = text[0]
             rows = table(name)
             found[f"{name} operations"] = list(dict.fromkeys(row.get("OpType") for row in rows))
+            if name == "metrics.csv":  # v5 has no fixed order here.
+                found[f"{name} operations"].sort()
             if name == "metrics.total.csv":
                 kept = ("OpType", "Concurrency", "NodeCount", "CountFail") + (() if timed else ("CountSucc", "Size"))
                 found[name] = [{key: row[key] for key in kept} for row in rows]
