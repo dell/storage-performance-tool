@@ -355,6 +355,7 @@ impl Flags {
                 .push("--output-metrics-bucket-enabled=false".into());
         }
         let overrides = args::overrides(&self.engine_override)?;
+        self.check_random_objects(workload, &overrides)?;
         let parts = self.data_settings(&env, workload, &overrides, &mut run)?;
         if workload.verifies() {
             verification::check_overrides(&overrides)?;

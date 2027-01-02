@@ -275,7 +275,10 @@ impl<'a> DistributedStep<'a> {
                         concurrency: load.limits.concurrency,
                         output: load.output.clone(),
                         repeats: load.recycle && load.items.has_inventory(),
-                        once: load.recycle && load.items.has_inventory() && !load.duplicates,
+                        once: load.recycle
+                            && load.items.has_inventory()
+                            && !load.duplicates
+                            && !load.random,
                         leaves: load.limits.leaves,
                         endless: load.recycle && load.limits.duration.is_none(),
                         range: load.ranges,

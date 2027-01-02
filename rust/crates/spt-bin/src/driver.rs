@@ -51,7 +51,7 @@ use std::{
 pub struct Plan {
     /// Of a mixed step, only those that it creates, if it does.
     pub items: Items,
-    pub shuffle: Option<crate::shuffle::Shuffle>,
+    pub order: Option<crate::order::Order>,
     pub op: OpType,
     pub output: Option<Mutex<BufWriter<File>>>,
     /// As in v5, a load that repeats its objects lists each of them once, at
@@ -103,10 +103,11 @@ impl Plan {
     /// The item of one operation, after recycling and shuffling.
     #[inline(always)]
     fn row(&self, index: u64) -> u64 {
-        let index = self.items.len().map_or(index, |n| index % n);
-        self.shuffle
+        let rows = self.items.len();
+        let next = rows.map_or(index, |n| index % n);
+        self.order
             .as_ref()
-            .map_or(index, |order| order.row(index))
+            .map_or(next, |order| order.row(index, next, rows))
     }
 
     /// Whether an object is left for another operation.
@@ -505,12 +506,15 @@ pub(crate) fn note(
     let ordered = (kind == StepKind::Mixed && settings["load"]["op"]["shuffle"] == true).then_some(
         "load.op.shuffle has no effect on a mixed step, which always reads in a random order, creates objects in the order of their names, and deletes the oldest ones first",
     );
+    let random = (kind == StepKind::Mixed && crate::order::Random::is_asked(settings)).then_some(
+        "load.op.randomItems has no effect on a mixed step, which always reads in a random order",
+    );
     let timed =
         deletes::are_asked(settings) && settings["output"]["metrics"]["timing"]["persist"] == true;
     let timed = timed.then_some(
         "output.metrics.timing.persist has no effect on a standalone DELETE, whose delete.requests.csv has the time of each request",
     );
-    let idle = [idle, ordered, timed].into_iter().flatten();
+    let idle = [idle, ordered, random, timed].into_iter().flatten();
     let idle = idle.map(|text| ("INFO", text.to_owned()));
     let notes: Vec<_> = notes.chain(cells::note(settings, op)).chain(idle).collect();
     crate::artifacts::note(dir, id, &notes).map_err(|_| "cannot write the notes of the step")

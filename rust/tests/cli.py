@@ -12,6 +12,7 @@ import subprocess
 import threading
 import time
 import urllib.request
+from collections import Counter
 
 import integrity
 import mixed
@@ -115,6 +116,24 @@ def a_scenario_repeats_the_same_operations(run, work):
             assert (r.work / directory / "log").is_dir()
         names = [name for name, *_ in server.log]
         assert server.count == {"PUT": 6, "DELETE": 6} and sorted(server.objects) == ["/fixture/again/a", "/fixture/again/b"], names
+
+
+@case
+def a_read_chooses_its_objects_as_told(run, work):
+    for more, reads, each in ([], 60, {6}), (["--random-objects"], 60, None), (["--engine-override=load.op.recycle.mode=false"], 10, {1}):
+        seen = Counter()
+
+        class Counts(integrity.Storage):
+            def do_GET(self):
+                with self.server.lock:
+                    seen[self.path] += 1
+                super().do_GET()
+        with storage(handler=Counts) as server:
+            run(["run", "read", "-n", "60", "-t", "1", "--seed-objects=10", "-o", "1KB", "--read-phase-pause-seconds=1", "--cleanup",
+                 "-b", "fixture", "-e", f"http://127.0.0.1:{server.server_port}", *more]).end()
+            assert server.count == {"PUT": 10, "GET": reads, "DELETE": 10}, (more, server.count)
+        # Every object as often as the others, unless each read takes any of them.
+        assert set(seen.values()) == each if each else len(set(seen.values())) > 1, (more, seen)
 
 
 @case

@@ -60,7 +60,7 @@ pub(super) struct Flags {
         "use_rdma", "rdma_local_ip", "rdma_device", "rdma_threshold", "rdma_fallback", "rdma_timeout_ms",
         "rdma_allow_missing_bytes_header", "rdma_buffer_pool", "rdma_pool_shortfall", "rdma_pool_budget",
         "rdma_copy_threads", "rdma_log_level",
-        "read_phase_pause_seconds", "shuffle", "shuffle_batch_size", "part_size", "mpu_concurrent_objects", "mpu_concurrent_parts",
+        "read_phase_pause_seconds", "shuffle", "shuffle_batch_size", "random_objects", "part_size", "mpu_concurrent_objects", "mpu_concurrent_parts",
         "get_distrib", "stat_distrib", "put_distrib", "delete_distrib", "read_items_file", "delete_items_file",
         "range_size", "range_offset", "range_align", "checksum",
         "versions", "defer_verification", "allow_empty_selection", "integrity_max_console_failures",
@@ -163,6 +163,10 @@ pub(super) struct Flags {
     pub shuffle: bool,
     #[arg(long)]
     pub shuffle_batch_size: Option<u32>,
+    /// Read any of the objects each time, also one that was read or has failed before.
+    /// With workers, each one chooses from its share of them.
+    #[arg(long)]
+    pub random_objects: bool,
     /// Repeatable engine setting, path=value.
     #[arg(long)]
     pub engine_override: Vec<String>,

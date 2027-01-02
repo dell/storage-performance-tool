@@ -830,6 +830,14 @@ about that after a mixed step.
 - `load.op.shuffle` mixes the objects within each `load.batch.size` of them, for any
   load that has a list or makes new names. `spt run read --shuffle` does this for reads.
   A mixed step has an order of its own, and `messages.log` says that this changes nothing there.
+- `load.op.randomItems=true` lets each READ take any object of the list, whatever the others have
+  taken. `spt run read --random-objects` does this. An object can come several times or never, and
+  one that has failed stays among them, so its failures add up until `load.op.limit.fail.count` or another
+  limit ends the load. With workers each one takes objects from its own share, and needs at
+  least one. The list in `item.output.file` has a row for every successful operation. The setting is refused with
+  `load.op.recycle.mode`, `load.op.shuffle`, metadata mode and a manifest that names versions
+  (unless `storage.object.versioning=true`), and for the loads of a pipeline. In a mixed step
+  it changes nothing, as its reads always do this.
 - A load that repeats its objects lists each of them once in `item.output.file`. With
   `load.op.output.duplicates=true` it has a row for every successful operation. Loads that change data
   and metadata mode refuse this, as nobody could use such a list afterwards, and so does a load

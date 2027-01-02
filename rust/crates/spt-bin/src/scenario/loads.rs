@@ -367,7 +367,7 @@ impl PreparedStep {
             .map(|load| {
                 load.stage
                     .expect("one of several loads")
-                    .repeating(load.repeats)
+                    .repeating(load.repeats && !load.random)
             })
             .collect();
         let mut stages = if kind == StepKind::Pipeline {
@@ -379,6 +379,7 @@ impl PreparedStep {
         };
         for (stage, load) in stages.iter_mut().zip(&loads) {
             if load.repeats
+                && !load.random
                 && let Some(rows) = load.plan.items.len()
             {
                 stage.repeat(rows);

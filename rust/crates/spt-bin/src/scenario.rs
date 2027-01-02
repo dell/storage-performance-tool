@@ -15,6 +15,7 @@ use crate::{
         tables::Tables,
         traces,
     },
+    order::{Order, Random, Shuffle},
     settings,
 };
 use serde_json::{Value, json};
@@ -213,7 +214,10 @@ struct ValidatedLoad {
     fail_rate: bool,
     deletes: Option<removal::Settings>,
     op: OpType,
+    /// It never runs out of existing objects.
     recycle: bool,
+    /// It takes any of them, and leaves none out.
+    random: bool,
     /// An object that comes again is in the list as often.
     duplicates: bool,
     batch: Option<u64>,
@@ -253,6 +257,7 @@ struct PreparedLoad {
     plan: Plan,
     /// It can work on an object more than once.
     repeats: bool,
+    random: bool,
     /// That, and it lists each of them once.
     once: bool,
     listing: Option<listing::Settings>,
@@ -772,6 +777,37 @@ impl ValidatedLoad {
         // So do those of a LIST step.
         let recycle =
             v["load"]["op"]["recycle"]["mode"] == true && mixed.is_none() && listing.is_none();
+        let random = Random::is_asked(v) && mixed.is_none();
+        if random {
+            let refusal = if op != OpType::Read {
+                let op = op.as_str();
+                Some(format!(
+                    "is only for READ, not {op}. For spt run read there is --random-objects"
+                ))
+            } else if recycle {
+                Some(
+                    "needs load.op.recycle.mode=false, as it never runs out of objects anyway"
+                        .into(),
+                )
+            } else if v["load"]["op"]["shuffle"] == true {
+                Some("is unavailable with load.op.shuffle".into())
+            } else if integrity.is_some() {
+                Some("is unavailable with storage.integrity.mode=metadata, which reads each object once".into())
+            } else if place.handed() || place.hands_over() {
+                Some(
+                    "is unavailable for the loads of a pipeline, which pass their objects on"
+                        .into(),
+                )
+            } else if !finite {
+                Some("needs existing objects, such as those of item.input.file".into())
+            } else {
+                None
+            };
+            if let Some(reason) = refusal {
+                return Err(format!("{} {reason}", Random::SETTING).into());
+            }
+        }
+        let recycle = recycle || random;
         let mut limits = settings::limits(v)?;
         if mixed.is_some() {
             limits.rate = 0.;
@@ -839,7 +875,7 @@ impl ValidatedLoad {
                 return Err(format!("load.op.shuffle is unavailable for {what}").into());
             }
             let batch = v["load"]["batch"]["size"].as_u64().unwrap_or_default();
-            crate::shuffle::Shuffle::validate(batch)?;
+            Shuffle::validate(batch)?;
             Some(batch)
         } else {
             None
@@ -860,7 +896,7 @@ impl ValidatedLoad {
         let duplicates = v["load"]["op"]["output"]["duplicates"] == true;
         let fail_rate = v["load"]["op"]["limit"]["fail"]["rate"] == true && deletes.is_none();
         // Only an object that comes again can have several rows.
-        if duplicates && recycle && finite && (output.is_some() || place.hands_over()) {
+        if duplicates && recycle && !random && finite && (output.is_some() || place.hands_over()) {
             let reason = if place.hands_over() {
                 Some("a load of a pipeline that hands on the objects it repeats")
             } else if changes {
@@ -958,6 +994,7 @@ impl ValidatedLoad {
             deletes,
             op,
             recycle,
+            random,
             duplicates,
             batch,
             mock_root,
@@ -1178,6 +1215,7 @@ impl ValidatedLoad {
             deletes,
             op,
             recycle,
+            random,
             duplicates,
             batch,
             mock_root,
@@ -1213,6 +1251,9 @@ impl ValidatedLoad {
         let inventory = items.has_inventory();
         // New items never repeat.
         let repeats = recycle && inventory;
+        // As in v5, any object can come again at random, whatever became of
+        // the operations on it, and an output list has each of its results.
+        let in_turn = repeats && !random;
         let (items, mix) = match (mixed, handed) {
             (Some(mixed), _) => {
                 let (items, mix) = mixed.open(items, participant, limits.concurrency, stop)?;
@@ -1229,6 +1270,11 @@ impl ValidatedLoad {
             } else {
                 integrity.is_some()
             };
+        let never =
+            place.kind == StepKind::Weighted && stage.is_some_and(|stage| !stage.has_weight());
+        if items.is_empty() && random && participant && !never {
+            return Err(Random::NO_OBJECTS.into());
+        }
         if items.is_empty() && !nothing {
             if participant && recycle && limits.duration.is_none() {
                 return Err(
@@ -1242,6 +1288,10 @@ impl ValidatedLoad {
         }
         if files && op != OpType::Noop && items.has_versions() {
             return Err("the fs storage driver has no versions of objects, which the manifest in item.input.file names".into());
+        }
+        if random && items.is_manifest() && items.has_versions() && !versions {
+            let reason = "cannot read the versions of objects that the manifest in item.input.file names. Leave its version_id empty to read the current ones";
+            return Err(format!("{} {reason}", Random::SETTING).into());
         }
         let updates = op == OpType::Update && cells.is_some();
         let cells = cells.map(cells::Settings::open).transpose()?;
@@ -1261,8 +1311,10 @@ impl ValidatedLoad {
         let target = target.filter(|_| !nothing);
         let rows = items.len().into_iter().chain(limits.count).min();
         let shuffle = batch
-            .map(|batch| crate::shuffle::Shuffle::new(rows.unwrap_or(u64::MAX), batch))
+            .map(|batch| Shuffle::new(rows.unwrap_or(u64::MAX), batch))
             .transpose()?;
+        let any = random.then(|| Order::Random(Random::new()));
+        let order = shuffle.map(Order::Shuffled).or(any);
         let mut payloads = Payloads {
             sizes: match &mix {
                 Some(mix) => mix.payloads(&items),
@@ -1309,7 +1361,7 @@ impl ValidatedLoad {
             .transpose()?;
         let ranges = ranges.map(|settings| {
             // Beside other loads, the step knows what to read again.
-            let rows = items.len().filter(|_| repeats && stage.is_none());
+            let rows = items.len().filter(|_| in_turn && stage.is_none());
             ranges::Ranges::new(settings, &mut limits, rows)
         });
         let retry = retries.map(|limit| retry::Retry::new(limit, &mut limits));
@@ -1343,7 +1395,7 @@ impl ValidatedLoad {
                 pace,
             ))
         });
-        let rows = items.len().filter(|_| repeats && stage.is_none());
+        let rows = items.len().filter(|_| in_turn && stage.is_none());
         // New objects never come again.
         let renews = renews && repeats;
         let changes = renews || updates;
@@ -1365,7 +1417,7 @@ impl ValidatedLoad {
             split: payloads.split.map(split::Split::new),
             parts: split,
             items,
-            shuffle,
+            order,
             op,
             output: None,
             latest: None,
@@ -1385,7 +1437,8 @@ impl ValidatedLoad {
             stage,
             plan,
             repeats,
-            once: repeats && !duplicates,
+            random,
+            once: in_turn && !duplicates,
             listing,
             integrity,
             target,
@@ -1508,6 +1561,7 @@ impl PreparedStep {
             byte_limit,
             metrics,
             repeats: _,
+            random: _,
             once,
             stage: _,
             notes: _,

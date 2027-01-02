@@ -48,6 +48,7 @@ impl Flags {
             object_count: if tables { 0 } else { self.object_count },
             duration: text(&self.duration),
             range_size: text(&self.range.range_size),
+            read_random_objects: self.random_objects,
             ..Given::default()
         };
         if let Some(target) = target {

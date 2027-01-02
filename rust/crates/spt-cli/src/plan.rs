@@ -185,6 +185,7 @@ impl Flags {
         if mixed {
             return self.mix(plan);
         }
+        let engine_args = plan.run.engine_args.clone();
         let mut items = self.items_file.clone().unwrap_or_default();
         if !from_file {
             let name = match () {
@@ -223,8 +224,14 @@ impl Flags {
                 return Err("--items-file cannot be empty".into());
             }
             let step = plan.existing("read", "ReadLoad", &items);
-            // v5.17.4 cycles through the inventory even when a count exceeds its length.
-            step["load"]["op"]["recycle"]["mode"] = json!(true);
+            // As in v5, a read goes through its objects again and again, also
+            // for a count, unless an override says otherwise.
+            let recycle = params::setting(&engine_args, "load-op-recycle-mode");
+            let once = recycle.is_some_and(|mode| mode.trim().eq_ignore_ascii_case("false"));
+            step["load"]["op"]["recycle"]["mode"] = json!(!once && !self.random_objects);
+            if self.random_objects {
+                step["load"]["op"]["randomItems"] = json!(true);
+            }
             if let Some(range) = range {
                 step["load"]["op"]["read"]["range"] = range;
             }
@@ -242,6 +249,49 @@ impl Flags {
             plan.existing("delete", "DeleteLoad", &items);
             if !read && !save_items {
                 plan.run.temporary_items = Some(items);
+            }
+        }
+        Ok(())
+    }
+
+    /// An override would reach every step of a run, and each object of a read
+    /// at random can come again anyway.
+    pub(super) fn check_random_objects(
+        &self,
+        workload: Workload,
+        overrides: &[String],
+    ) -> Result<(), String> {
+        const SETTING: &str = "load-op-randomItems";
+        if params::setting(overrides, SETTING).is_some() {
+            return Err("the engine override load.op.randomItems would reach every step of the run. Use --random-objects with read instead".into());
+        }
+        if !self.random_objects {
+            return Ok(());
+        }
+        match workload {
+            Workload::Read => {}
+            Workload::Mixed => {
+                return Err("--random-objects is not supported for mixed, whose reads already choose their objects at random".into());
+            }
+            other => {
+                let name = other.name();
+                return Err(format!(
+                    "--random-objects is not supported for {name}, only for read"
+                ));
+            }
+        }
+        if self.shuffle {
+            return Err("--random-objects cannot be used with --shuffle".into());
+        }
+        for (option, path) in [
+            ("load-op-shuffle", "load.op.shuffle"),
+            ("load-op-recycle-mode", "load.op.recycle.mode"),
+        ] {
+            let given = params::setting(overrides, option).unwrap_or_default();
+            if given.trim().eq_ignore_ascii_case("true") {
+                return Err(format!(
+                    "--random-objects cannot be used with the engine override {path}=true"
+                ));
             }
         }
         Ok(())

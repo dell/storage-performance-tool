@@ -73,6 +73,8 @@ pub struct Workload {
     #[serde(deserialize_with = "lenient")]
     pub interfaces: Vec<String>,
     pub range_size: String,
+    /// Each read has chosen any of the objects.
+    pub read_random_objects: bool,
     #[serde(skip_serializing)]
     pub keep_scenario: bool,
 }

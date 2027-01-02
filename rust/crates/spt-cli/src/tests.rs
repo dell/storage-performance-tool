@@ -415,6 +415,77 @@ fn a_mock_run_deletes_what_it_creates() {
 }
 
 #[test]
+fn a_read_repeats_its_objects_unless_told_otherwise() {
+    let read = |flags: &str| {
+        let plan = run(&format!("run read -n 5 {flags}"));
+        let read = (plan.steps.iter()).find(|step| step.class == "ReadLoad");
+        let op = &read.unwrap().overlay["load"]["op"];
+        let random = op.get("randomItems").cloned().unwrap_or_default();
+        (op["recycle"]["mode"].clone(), random)
+    };
+    let recycle = "--engine-override load.op.recycle.mode";
+    for files in ["", "--items-file a.csv"] {
+        for (flags, mode) in [
+            (String::new(), true),
+            (format!("{recycle}=false"), false),
+            (format!("{recycle}=FALSE"), false),
+            (format!("{recycle}=true"), true),
+            (format!("{recycle}=false {recycle}=true"), true),
+        ] {
+            assert_eq!(
+                read(&format!("{files} {flags}")),
+                (json!(mode), json!(null))
+            );
+        }
+        let random = format!("{files} --random-objects");
+        assert_eq!(read(&random), (json!(false), json!(true)));
+        let random = format!("{random} {recycle}=false");
+        assert_eq!(read(&random), (json!(false), json!(true)));
+    }
+    let seeded = run("run read -n 5 --random-objects --cleanup");
+    for step in [&seeded.steps[0], &seeded.steps[2]] {
+        assert!(step.overlay["load"]["op"]["randomItems"].is_null());
+    }
+    assert!(seeded.params.scenario_params.read_random_objects);
+    for (line, reason) in [
+        ("read --random-objects --shuffle", "with --shuffle"),
+        (
+            "mixed -d 1s --random-objects",
+            "already choose their objects",
+        ),
+        ("write --random-objects", "not supported for write"),
+        ("list --random-objects", "not supported for list"),
+        (
+            "read-verify --random-objects",
+            "not supported for read-verify",
+        ),
+        (
+            "read --random-objects --engine-override load.op.shuffle=true",
+            "load.op.shuffle=true",
+        ),
+        (
+            "read --random-objects --engine-override load.op.recycle.mode=True",
+            "load.op.recycle.mode=true",
+        ),
+        (
+            "read --engine-override load.op.randomItems=false",
+            "Use --random-objects",
+        ),
+        (
+            "write --engine-override load-op-randomItems=true",
+            "Use --random-objects",
+        ),
+    ] {
+        let error = resolve(&format!("run {line}"), s3_env()).err();
+        assert!(
+            error.as_ref().is_some_and(|e| e.contains(reason)),
+            "{line}: {error:?}"
+        );
+    }
+    assert!(resolve("run --scenario a.js --random-objects", s3_env()).is_err());
+}
+
+#[test]
 fn invalid_arguments_never_echo_values() {
     for line in [
         "run mock -n 1 -d 2s",

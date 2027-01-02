@@ -3,9 +3,9 @@
 //! metrics sink. A prepared step owns its validated inputs and runs once.
 mod artifacts;
 mod driver;
+mod order;
 mod scenario;
 mod settings;
-mod shuffle;
 
 pub use driver::{deletes::evidence::has_left, integrity::damaged};
 #[cfg(all(

@@ -641,6 +641,98 @@ def every_load_can_take_its_objects_in_another_order(run, work):
 
 
 @case
+def a_read_can_take_any_object(run, work):
+    out, = names(work, "out")
+    everything = stored(20)
+    items = listed(work, everything)
+    objects = {path: each for path, each in everything.items() if path[-1] != "7"}
+    random = ["--load-op-randomItems=true", "--load-op-limit-count=600"]
+    sdk = type("Sdk", (ROUTES["aws"][1]["by"],), {"storage": type("Storage", (Faulty, data.Storage), {})})
+    for name, (more, how) in (ROUTES | {"aws": ([], {"by": sdk})}).items():
+        out.unlink(missing_ok=True)
+        r = run(on("read", items, out, *random, *more), objects=objects, mode=Faults(lambda *_: None), **how)
+        asked, counts = r.server.mode.attempts("GET"), r.custody()
+        # Those that are missing stay among them. Each of the 20 comes 30 times on average.
+        assert r.code == 0 and sum(asked.values()) == 600 and set(asked) == set(everything), (name, r.output, asked)
+        assert len(set(asked.values())) > 1 and all(5 < n < 70 for n in asked.values()), (name, asked)
+        assert counts["failed"] == sum(asked[path] for path in everything if path not in objects), (name, counts)
+        assert "not used again" not in r.says(), (name, r.says())
+        # The list has each result.
+        assert Counter(row[0] for row in rows(out)) == {path: asked[path] for path in objects}, (name, rows(out))
+    # Nothing but a limit ends it.
+    r = run(on("read", items, None, random[0], "--load-step-limit-time=1s", "--load-op-limit-rate=200"), objects=objects)
+    assert r.code == 0 and 100 < r.done()[0] and r.custody()["stop"] == "Deadline" and 0.9 < r.seconds < 5, (r.output, r.done())
+    r = run(on("read", items, None, *random, "--load-op-limit-fail-count=3"), objects={})
+    assert r.code == 1 and r.custody()["stop"] == "FailureLimit" and 4 <= r.custody()["failed"] <= 7, r.output
+    # Every attempt is about the same one.
+    r = run(on("read", items, None, *random, *retry()), objects=everything, mode=first(2))
+    assert r.code == 0 and r.done()[:2] == (600, 0) and told(r)[0] == 2 * sum(map(chosen, everything)), (r.output, told(r))
+    # So are all requests of one in parts.
+    r = run(on("read", items, None, *random, "--item-data-ranges-threshold=300"), objects=objects, mode=Faults(lambda *_: None))
+    asked = r.server.mode.attempts("GET")
+    assert r.code == 0 and r.done()[0] == sum(asked[path] for path in objects) / 4 and 400 < r.done()[0] < 600, (r.output, asked)
+    # And ranges do not change what it chooses from.
+    source = work.with_name(f"{work.name}-ranges.js")
+    config = {"load": {"op": {"type": "read", "randomItems": True, "limit": {"count": 600}, "read": {"range": {"size": "100"}}}}, "item": {"input": file(items)}}
+    source.write_text(f"Load.config({json.dumps(config)}).run();\n")
+    r = run(["engine", f"--run-scenario={source}", "--run-id=77"], objects=objects, mode=Faults(lambda *_: None))
+    asked = r.server.mode.attempts("GET")
+    assert r.code == 0 and sum(asked.values()) == 600 and r.custody()["failed"] == sum(asked[path] for path in everything if path not in objects) > 20, (r.output, asked)
+    # Beside other loads too.
+    loads = [load("read", 300, input=file(items)), load("create", 300)]
+    loads[0]["load"]["op"]["randomItems"] = True
+    for one in loads:
+        one["load"]["op"]["weight"] = 50
+    r = run(stages.script(work, "Weighted", loads), objects=objects, mode=Faults(lambda *_: None))
+    asked = {path: n for path, n in r.server.mode.attempts("GET").items() if path in everything}
+    assert r.code == 0 and sum(asked.values()) == 300 and len(asked) > 15 and len(set(asked.values())) > 1, (r.output, asked)
+
+
+@case
+def workers_choose_from_their_own_objects(run, work):
+    everything = stored(20)
+    items, two = listed(work, everything), listed(work, stored(2), "two")
+    random = ["--load-op-randomItems=true", "--load-op-limit-count=600"]
+    out, = names(work, "out")
+    with fleet(work) as workers:
+        r = run(on("read", items, out, *random, *workers.args), objects=everything, mode=Faults(lambda *_: None))
+        asked = r.server.mode.attempts("GET")
+        assert r.code == 0 and r.done()[0] == 600 == len(rows(out)) and set(asked) == set(everything) and len(set(asked.values())) > 1, (r.output, asked)
+        for limit in random[1], "--load-step-limit-time=5s":
+            r = run(on("read", two, None, random[0], limit, *workers.args), objects=everything)
+            assert r.code == 1 and "load.op.randomItems needs an object for each worker" in r.output and not r.count["GET"], r.output
+
+
+@case
+def not_every_load_can_take_any_object(run, work):
+    objects = stored(5)
+    items = listed(work, objects)
+    random, often = "--load-op-randomItems=true", "--load-op-limit-count=50"
+    for args, reason in (
+            (data.create(5, f"{work}-out.csv", random), "load.op.randomItems is only for READ, not CREATE"),
+            (on("stat", items, None, random, often), "load.op.randomItems is only for READ, not STAT"),
+            (on("read", items, None, random, often, "--load-op-recycle-mode=true"), "load.op.randomItems needs load.op.recycle.mode=false"),
+            (on("read", items, None, random, often, "--load-op-shuffle=true"), "load.op.randomItems is unavailable with load.op.shuffle"),
+            (integrity.read(integrity.inventory(work, integrity.stored(3)), random), "load.op.randomItems is unavailable with storage.integrity.mode=metadata")):
+        r = run(args, objects=objects)
+        assert r.code == 2 and reason in r.output and not r.count["GET"] and not r.count["PUT"], (reason, r.output)
+    loads = [load("read", 50, input=file(items)), load("stat")]
+    loads[0]["load"]["op"]["randomItems"] = True
+    r = run(stages.script(work, "Pipeline", loads), objects=objects)
+    assert r.code == 1 and "load.op.randomItems is unavailable for the loads of a pipeline" in r.output and not r.count["GET"], r.output
+    # A manifest can name versions, which reads without versioning do not ask for.
+    for version, code in ("v1", 2), ("", 0):
+        manifest = integrity.inventory(work, {path: [(version, each[-1][1], {})] for path, each in objects.items()}, f"versions-{code}")
+        r = run(on("read", manifest, None, random, often), objects=objects)
+        assert r.code == code and ("cannot read the versions of objects" in r.output) == (code == 2) and bool(r.count["GET"]) == (code == 0), r.output
+    mixed = work.with_name(f"{work.name}-mixed.js")
+    config = {"load": {"op": {"randomItems": True, "weights": {"put": 60, "delete": 40, "get": 0, "stat": 0}, "limit": {"count": 30}}}, "item": {"output": {"path": "/fixture"}}}
+    mixed.write_text(f"MixedLoad.config({json.dumps(config)}).run();\n")
+    r = run(["engine", f"--run-scenario={mixed}", "--run-id=77"])
+    assert r.code == 0 and "load.op.randomItems has no effect on a mixed step" in r.says(), r.says()
+
+
+@case
 def what_has_no_use_is_said(run, work):
     out, = names(work, "out")
     r = run(data.create(5, out, "--item-output-delay=2s"))

@@ -8,6 +8,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ### Added
 
+- **Native reads of random objects** — `spt run read --random-objects` and `load.op.randomItems` work as in the Java engine, with or without workers. SPT chooses each object when its read begins, so no reads are built ahead. `spt run read` also follows `--engine-override load.op.recycle.mode=false` now.
+
 - **Native operation traces** — With or without workers, `output.metrics.trace.persist=true` writes a row for each request to `op.trace.csv`, in v5's columns, for every kind of load except standalone DELETE, and `output.metrics.timing.persist=true` the latency and duration of each successful operation to `timing.metrics.log`. Both are in the directory of the step, and for v5's `/tmp/spt/timingMetrics_ID` this is a new place. See [traces](rust/README.md#write-down-every-request).
 
 - **Native mixed workloads** — With or without workers, `spt run mixed` and `MixedLoad` in scripts mix GET, STAT, PUT and DELETE by weight, with v5's options, seeding, cleanup and files. Each operation has its own metrics. Unlike in v5, `overall_completion_percent` shows the progress of the whole step. See [mixed workloads](rust/README.md#run-a-mixed-workload).
