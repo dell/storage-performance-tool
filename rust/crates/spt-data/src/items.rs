@@ -774,7 +774,7 @@ impl ItemPlan {
     /// Those that the load generates.
     pub fn names(&self) -> Option<Names> {
         match &self.source {
-            Input::Generated(names) => Some(names.names()),
+            Input::Generated(names) => Some(names.names(self.is_evaluated())),
             _ => None,
         }
     }

@@ -1321,6 +1321,9 @@ fn a_changing_prefix_needs_an_end() {
         ("#{1}B", 36, false),
         ("${1}-2", 36, false),
         ("${1}/", 36, false),
+        // An expression ends at the first brace.
+        ("{${1}%{0}}", 36, false),
+        ("#{1}}7", 36, false),
         ("a${1}-${1}", 36, true),
         ("", 36, false),
         ("12", 36, false),
@@ -1328,6 +1331,10 @@ fn a_changing_prefix_needs_an_end() {
         assert_eq!(open(prefix, radix, 0), expected, "{prefix}");
         assert!(!open(prefix, radix, 3), "{prefix}");
     }
+    // Other operations take it as it is.
+    let plan = json!({"item":{"naming":{"type":"serial","prefix":"/b/${1}"}}});
+    let plan = ItemPlan::parse(&plan, "UPDATE").unwrap();
+    assert!(!plan.names().unwrap().are_open());
 }
 
 #[test]

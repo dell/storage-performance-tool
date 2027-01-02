@@ -441,8 +441,9 @@ list that the last UPDATE has written. Reads with an older one fail. Use the sam
   step does not start if serial names repeat within its `load.op.limit.count`, or within the
   first 2^48 of each worker if it has no such limit. Of random names, SPT only compares the
   first million. This is not about a CREATE alone. Its objects have the data that belongs to
-  their names, so one that is written twice is the same as before, and its list has it twice.
-- If such a step has an `item.naming.prefix` that [can change](#names-that-change), the prefix has to
+  their names, so one that is written twice is the same as before, and its list has it twice. Only
+  with a [prefix that changes](#names-that-change) can the second one have other data.
+- If a step that changes objects has an `item.naming.prefix` that [can change](#names-that-change), the prefix has to
   end with a character that no number has, such as `-`. Otherwise nobody could tell `1` after `11` from
   `11` after `1`.
 - An UPDATE changes the current version of an object, also if the list names another one. So
@@ -568,8 +569,8 @@ CreateLoad.config({
   is an `item.output.file`.
 - In a pipeline, SPT remembers the names until the last load has had them.
 - End a prefix with a constant, such as the `-` above. After an expression, two objects can get the same name
-  from different values and numbers, and the later one replaces the other. A step that changes
-  its objects refuses such a prefix.
+  from different values and numbers. The later one replaces the other, a list has both, and a verified
+  read of that list fails for one of them. A step that changes its objects refuses such a prefix.
 - Operations run at the same time, so which object gets which value can differ between two runs.
 - v5 takes the first 256 values of a prefix before it names an object, so a number there begins
   with 257.
@@ -1149,6 +1150,7 @@ of the command line. Those in the script have their own. Differences from v5:
 - An expression needs a value when the step starts. Otherwise the step is refused, while v5
   sends an empty text. Write a first value behind an expression with `this.last()`.
 - SPT refuses an expression whose text, or first value, is another one. v5 evaluates some of them again.
+  A later value that looks like an expression is only a text.
 - If a later evaluation fails, `${...}` is empty, as in v5, and `#{...}` keeps its value.
 - A request fails, and is not sent, if an expression gives it a header or argument that
   SPT sets itself, that is there already, or that HTTP does not permit. `errors.log` names
