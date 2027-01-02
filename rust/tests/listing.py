@@ -263,7 +263,9 @@ def names_seen_before_a_timeout_are_not_lost(run, work):
             return text if n <= 4 else re.sub(f"<Contents><Key>{hides}</Key>.*?</Contents>", "", text)
         directory = work.with_name(f"{work.name}-{hides}")
         r = run(read_verify(), objects=objects, mode=answer, directory=directory)
-        assert r.count["LIST"] == 5 and "dividing the listing timed out" in (r.steps[0] / "messages.log").read_text()
+        says = (r.steps[0] / "messages.log").read_text()
+        # The limits of the request and of all four of them end at nearly the same time.
+        assert r.count["LIST"] == 5 and ("dividing the listing timed out" in says or "cannot divide the listing by" in says), (r.count, says)
         return r
     with ThreadPoolExecutor(2) as pool:
         whole, short = pool.map(go, ["c", "b"])
