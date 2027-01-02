@@ -497,7 +497,7 @@ starts, and chooses the names that start with `item.naming.prefix`.
 - READ, UPDATE, STAT, DELETE and NOOP work on these objects, and so do the first load of a
   pipeline, the loads of a weighted step, and the objects that a mixed step reads. With [workers](#run-a-distributed-step), the
   controller lists them and deals them out.
-- The listing ends at `load.op.limit.count` objects, unless the step repeats them.
+- The listing ends at `load.op.limit.count` objects. Steps that repeat them only repeat these.
 - As in v5, the name of an object of SPT says where its data begins, if `item.naming.radix` is the
   one of the step that made it. So `item.data.verify=true` works, but not after an UPDATE of
   some of its data, or with other names. Without the comparison, the data of other names begins at 0 in the output list,
@@ -508,7 +508,8 @@ Differences from v5:
 
 - A step that finds nothing fails, as does one that cannot list the place. v5 ends without an operation.
 - SPT asks up to three times for a page if the service is busy or has no answer.
-- The path can be written without a slash at its start, where v5 finds nothing.
+- The name of a bucket can come without a slash at its start, where v5 finds nothing. That
+  of a directory has to be a whole path.
 - Names with a comma or a line break are refused, because no item list can have them. With
   `storage.object.versioning=true`, so are keys that look as if they had a version.
 - SPT refuses a path below a bucket, such as `/my-bucket/logs`, and says what to write
@@ -521,7 +522,8 @@ A CREATE step with `item.input.path` has the service copy these objects, or thos
 the whole path of its source below `item.output.path`, as in v5. The metrics count the sizes of the sources.
 
 - The path of the copies cannot be the bucket of the sources, or a directory that has the
-  sources below it. If only some sources can be their own copies, there is a warning.
+  sources below it. If only some sources can be their own copies, there is a warning, and
+  these fail without a request. An older version can replace the latest one.
 - Sources of a step with `storage.object.versioning=true` are the listed versions, or the
   current ones.
 - The fs driver copies the data itself. It never copies a file onto itself, and a source
@@ -546,6 +548,8 @@ CreateLoad.config({
 ```
 
 - Each of them needs a value when the step starts, [as in a header](#headers-and-arguments-that-change).
+- An expression `%{...}` that does not follow one of these has a single value for all objects, as
+  in `/%{env:get('S3_BUCKET')}/${path:random(16, 2)}`. So it can be a bucket.
 - The bucket cannot change. Neither can names of steps with several target buckets, of mixed steps, or of
   objects from a listing or an item list. SPT refuses those before the step.
 - Each load and each worker has values of its own. A name with a comma ends the step if there

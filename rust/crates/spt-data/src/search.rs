@@ -17,13 +17,13 @@ impl Search {
         let radix = integer(&naming["radix"], 36)?;
         let radix = u32::try_from(radix).ok().filter(|n| (2..=36).contains(n));
         Ok(Self {
-            path: path.trim_end_matches('/').to_owned(),
+            path: path.strip_suffix('/').unwrap_or(path).to_owned(),
             prefix: setting(&naming["prefix"], "")?.to_owned(),
             radix: radix.ok_or("invalid item.naming.radix")?,
         })
     }
 
-    /// As the settings have it, without a slash at its end.
+    /// As the settings have it, without one slash at its end.
     pub fn path(&self) -> &str {
         &self.path
     }
@@ -48,7 +48,7 @@ mod tests {
 
     #[test]
     fn names_of_spt_say_where_their_data_begins() {
-        let of = |radix| Search::parse(&json!({"naming": {"radix": radix}}), "/b//").unwrap();
+        let of = |radix| Search::parse(&json!({"naming": {"radix": radix}}), "/b/").unwrap();
         let search = of(json!(null));
         assert_eq!((search.path(), search.prefix()), ("/b", ""));
         for (name, prefix, offset) in [

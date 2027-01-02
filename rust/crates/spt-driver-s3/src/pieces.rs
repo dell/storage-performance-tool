@@ -396,6 +396,31 @@ impl Client {
     }
 }
 
+/// The answer about a copy, which can also name the version of the source.
+#[derive(Default)]
+struct Copied {
+    reply: Reply,
+    source: Named,
+}
+
+impl Visitor for Copied {
+    fn status(&mut self, status: u16) {
+        self.reply.status(status);
+    }
+
+    fn header(&mut self, name: &str, raw: &[u8]) {
+        if name.eq_ignore_ascii_case("x-amz-copy-source-version-id") {
+            self.source.header("x-amz-version-id", raw);
+        } else {
+            self.reply.header(name, raw);
+        }
+    }
+
+    fn body(&mut self, part: &[u8]) {
+        self.reply.body(part);
+    }
+}
+
 impl Client {
     async fn copy(
         &mut self,
@@ -417,7 +442,7 @@ impl Client {
             named.push_str("?versionId=");
             encode::<false>(source.version, named);
         }
-        let mut reply = Reply::default();
+        let mut reply = Copied::default();
         let sent = if self.sender.is_some() {
             let named = std::mem::take(&mut self.query);
             let what = What::Copy { source: &named };
@@ -443,16 +468,19 @@ impl Client {
             sent.map_err(|_| RequestError::Transport)
         };
         let result = match sent?.status {
-            200 | 201 | 204 if reply.refuses_copy() => Err(RequestError::NotCopied),
+            200 | 201 | 204 if reply.reply.refuses_copy() => Err(RequestError::NotCopied),
             200 | 201 | 204 => Ok(source.size),
             status => Err(RequestError::Http(status)),
         };
+        if !source.version.is_empty() {
+            // It can be a copy of another one.
+            reply.source.judge(source.version, result)?;
+        }
         let special = self.config.special.as_ref();
         if !special.is_some_and(|special| special.versions) {
             return result;
         }
-        // The answer also names the version of the source, in another header.
-        let named = reply.into_named();
+        let named = reply.reply.into_named();
         let bytes = named.judge(version, result)?;
         named.replace(version)?;
         Ok(bytes)

@@ -622,6 +622,10 @@ impl ValidatedStep {
                     _ => files = load.files,
                 }
             }
+            // The last load lists the objects that the first one names.
+            if loads.last().is_some_and(|load| load.listed) {
+                loads[0].items.will_be_listed();
+            }
         }
         loads::check(&loads)?;
         if step.kind == StepKind::Pipeline && loads.iter().any(|load| load.changes) {
@@ -826,10 +830,14 @@ impl ValidatedLoad {
         if mixed.is_some() && items.is_evaluated() {
             return Err("item.output.path and item.naming.prefix of a mixed step cannot have expressions such as ${...} or #{...}".into());
         }
-        items.evaluate(output.is_some() && integrity.is_none(), |text| {
+        items.evaluate(|text| {
             let text = spt_config::Template::parse(text)?;
             Ok(Box::new(move || text.now().map_err(Into::into)))
         })?;
+        let listed = output.is_some() || received.listed;
+        if listed && integrity.is_none() {
+            items.will_be_listed();
+        }
         let target = driver::TargetSettings::from_config(v, op)?;
         let tables = Tables::open(v)?;
         let pool = match &mixed {
@@ -905,7 +913,7 @@ impl ValidatedLoad {
             files: driver::files::are_used(v),
             tables,
             target,
-            listed: output.is_some() || received.listed,
+            listed,
             output,
             limits,
             byte_limit,

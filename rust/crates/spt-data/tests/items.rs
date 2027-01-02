@@ -846,7 +846,10 @@ fn new_objects_have_texts_of_their_own() {
         plan.preview_path(None, &mut bucket).unwrap();
         assert_eq!(bucket, "/b/");
         assert_eq!(plan.buckets().names(), ["b"]);
-        plan.evaluate(listed, counted).unwrap();
+        plan.evaluate(counted).unwrap();
+        if listed {
+            plan.will_be_listed();
+        }
         plan.open().unwrap()
     };
     // Nobody keeps what nobody asks for again.
@@ -891,7 +894,7 @@ fn new_objects_have_texts_of_their_own() {
     let mut local = config("#{n}", "x");
     local["storage"]["driver"]["type"] = json!("fs");
     let mut plan = ItemPlan::parse(&local, "CREATE").unwrap();
-    plan.evaluate(false, counted).unwrap();
+    plan.evaluate(counted).unwrap();
     // A later load with another driver finds the same object in its own way.
     let views = plan.open().unwrap().share(1, Told::SIZES);
     for _ in 0..2 {

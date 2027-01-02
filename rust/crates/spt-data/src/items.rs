@@ -32,6 +32,8 @@ pub struct Items {
     ring: Option<SeedRingBuffer>,
     /// Only for a copy: what comes before the names of its sources.
     from: Option<String>,
+    /// The step asks for versions of its objects.
+    versions: bool,
     /// This load gets each object only once, and nobody needs it after that.
     ends: bool,
 }
@@ -376,6 +378,11 @@ impl ItemPlan {
         // As in v5, a prefix with a leading slash can name the bucket, too. A
         // single slash is its root.
         let prefix = setting(&item["naming"]["prefix"], "")?;
+        if can_change(prefix) {
+            return Err(
+                "a LIST step cannot have an expression that changes in item.naming.prefix".into(),
+            );
+        }
         let prefix = match prefix.strip_prefix('/') {
             Some(path) if path == bucket => "",
             Some(path) => match path.strip_prefix(bucket) {
@@ -555,24 +562,22 @@ impl ItemPlan {
     }
 
     /// Have `read` say what the expressions in these texts mean, if there are any.
-    /// It refuses one that has no value now. The names have to fit in a list
-    /// if the objects are `listed`.
-    pub fn evaluate(
-        &mut self,
-        listed: bool,
-        read: impl Fn(&str) -> Result<Text, String>,
-    ) -> Result<(), String> {
+    /// It refuses one that has no value now.
+    pub fn evaluate(&mut self, read: impl Fn(&str) -> Result<Text, String>) -> Result<(), String> {
         if let Input::Generated(names) = &self.source
             && self.is_evaluated()
         {
-            self.evaluated = Some(Evaluated::new(
-                &self.paths[0],
-                names.prefix(),
-                listed,
-                read,
-            )?);
+            self.evaluated = Some(Evaluated::new(&self.paths[0], names.prefix(), read)?);
         }
         Ok(())
+    }
+
+    /// An item list will have the objects. So a name that none can have is an
+    /// error from then on.
+    pub fn will_be_listed(&mut self) {
+        if let Some(evaluated) = &mut self.evaluated {
+            evaluated.list();
+        }
     }
 
     /// What the names of the new objects begin with, if the storage makes them
@@ -786,6 +791,7 @@ impl ItemPlan {
             paths: self.paths,
             ring,
             from: self.from,
+            versions: self.versions,
             ends: false,
         })
     }
@@ -854,6 +860,7 @@ impl Items {
             paths: Vec::new(),
             ring: None,
             from: None,
+            versions: items.versions,
             source: Source::Shared(items.clone(), notes.at(place)),
             ends: false,
         };
@@ -1313,7 +1320,10 @@ impl Items {
             if !local {
                 return join(path, from, name);
             }
-            let start = local_base(path, from);
+            let start = match is_below(name, from) {
+                true => 0,
+                false => local_base(path, from),
+            };
             path.push_str(name);
             local_join(path, start);
         };
@@ -1327,7 +1337,9 @@ impl Items {
             Source::Canonical(manifest) => {
                 let record = manifest.record(index)?;
                 record.path(path);
-                *version = record.version;
+                if self.versions {
+                    *version = record.version;
+                }
                 Ok(())
             }
             _ => Err("only an item list has the sources of copies".into()),
@@ -1675,6 +1687,16 @@ fn local_join(buf: &mut String, start: usize) {
     } else if !base.is_empty() && name.starts_with('/') {
         buf.remove(start);
     }
+}
+
+/// Whether the absolute name of a file begins with this path, however many
+/// slashes each of them has.
+fn is_below(name: &str, path: &str) -> bool {
+    let parts = |text| str::split(text, '/').filter(|part| !part.is_empty());
+    let mut name_parts = parts(name);
+    name.starts_with('/')
+        && path.starts_with('/')
+        && parts(path).all(|part| name_parts.next() == Some(part))
 }
 
 /// A listed name without its version, and that. It does not have a path of the

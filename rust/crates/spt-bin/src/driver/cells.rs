@@ -424,7 +424,7 @@ struct Turn {
     change: Option<Change>,
     /// Why nothing can be requested, or what became of the connection if the
     /// lane has asked for one already.
-    opened: Result<Option<Result<(), RequestError>>, &'static str>,
+    opened: Result<Option<Result<(), RequestError>>, RequestError>,
 }
 
 pub(crate) struct Lane<C> {
@@ -456,9 +456,10 @@ impl<C: Carrier> Lane<C> {
         let updates = plan.op == OpType::Update;
         let located = if plan.files.is_some() {
             plan.items.local_path(row, path)
-        } else if plan.versions {
+        } else if plan.versions && !cells.copies {
             plan.items.versioned_path(row, path, version)
         } else {
+            // A copy is a new version, whatever the one before it has.
             plan.items.path(row, path)
         };
         let size = located.map_err(Failure::Fatal)?;
@@ -468,6 +469,8 @@ impl<C: Carrier> Lane<C> {
                 .items
                 .source(row, plan.files.is_some(), source, version);
             found.map_err(Failure::Fatal)?;
+            // An older version can become the latest one again.
+            let same = plan.files.is_none() && version.is_empty() && *source == self.path;
             self.spans.clear();
             self.spans.extend(Span::new(0, size as u64));
             self.turn = Some(Turn {
@@ -475,7 +478,10 @@ impl<C: Carrier> Lane<C> {
                 row,
                 state: State::new(0, size as u64, 0),
                 change: None,
-                opened: Ok(None),
+                opened: match same {
+                    true => Err(RequestError::OntoItself),
+                    false => Ok(None),
+                },
             });
             return Ok(());
         }
@@ -498,7 +504,7 @@ impl<C: Carrier> Lane<C> {
             });
         let (change, opened) = match chosen {
             Ok(change) => (change, Ok(None)),
-            Err(reason) => (None, Err(reason)),
+            Err(reason) => (None, Err(RequestError::NoRange(reason))),
         };
         if let (Some(change), Some(layers), None) = (&change, layers, &plan.files) {
             self.body.clear();
@@ -629,7 +635,7 @@ impl<C: Carrier> Connection for Lane<C> {
             plan.storage_error.get_or_init(|| reason);
             Failure::Storage
         };
-        let opened = opened.map_err(|reason| refused(RequestError::NoRange(reason)))?;
+        let opened = opened.map_err(refused)?;
         let sample = if let Some(files) = &plan.files {
             let work = Work {
                 state: change.map_or(state, |change| state.after(&change)),

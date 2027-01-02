@@ -59,6 +59,40 @@ pub(super) fn dynamic(text: &str) -> bool {
     spt_core::buckets::can_change(text)
 }
 
+/// Evaluate what is for the start of a step in a text that also has expressions
+/// of the other kind. The initial value of such a one stays as it is.
+pub(super) fn settle(text: &str, env: &Environment) -> Result<String> {
+    if text.len() > LIMIT {
+        return Err(TOO_LARGE);
+    }
+    let mut out = String::new();
+    let mut rest = text;
+    while let Some(next) = rest.chars().next() {
+        let live = ["${", "#{"].iter().find_map(|mark| expression(rest, mark));
+        let tail = if let Some((_, tail)) = live {
+            let tail = expression(tail, "%{").map_or(tail, |(_, tail)| tail);
+            out.push_str(&rest[..rest.len() - tail.len()]);
+            tail
+        } else if let Some((body, tail)) = expression(rest, "%{") {
+            let value = evaluate(body, env, None)?.text()?;
+            // Its text is no expression.
+            if spt_core::buckets::has_marker(&value) {
+                return Err(INVALID);
+            }
+            out.push_str(&value);
+            tail
+        } else {
+            out.push(next);
+            &rest[next.len_utf8()..]
+        };
+        rest = tail;
+    }
+    if out.len() > LIMIT {
+        return Err(TOO_LARGE);
+    }
+    Ok(out)
+}
+
 pub(super) fn resolve(input: &str, seed: bool, env: &Environment) -> Result<Value> {
     let mut rest = input;
     if dynamic(rest) {

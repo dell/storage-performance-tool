@@ -178,6 +178,24 @@ fn local_environment_is_explicit_and_isolated() {
     step.merge(&overlay).unwrap();
     step.settle_output(&mut HashMap::new()).unwrap();
     assert_eq!(step.values()["item"]["output"]["path"], "/fixture");
+    // One for the start of a step can be next to one for each object.
+    for (text, settled) in [
+        (
+            "/%{env:get('S3_BUCKET')}/${rnd.nextInt(5)}",
+            "/fixture/${rnd.nextInt(5)}",
+        ),
+        (
+            "/a%{1+1}/#{this.last()}%{1}%{2}${e}%{",
+            "/a2/#{this.last()}%{1}2${e}%{",
+        ),
+    ] {
+        let overlay = json!({"item":{"output":{"path":text},"naming":{"prefix":text}}});
+        step.merge(&overlay).unwrap();
+        step.settle_output(&mut HashMap::new()).unwrap();
+        let item = &step.values()["item"];
+        assert_eq!(item["output"]["path"], settled);
+        assert_eq!(item["naming"]["prefix"], settled);
+    }
     assert_eq!(step.values()["item"]["naming"]["seed"], 43);
     assert_eq!(step.evaluate_explicit_seed().unwrap(), Some(43));
     let mut participant = step.for_participant(&[]);

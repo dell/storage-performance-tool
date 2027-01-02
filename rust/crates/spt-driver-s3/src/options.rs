@@ -115,7 +115,7 @@ pub(super) struct Rules {
 pub(super) const SHIPPED_DATE: &str = "#{date:formatNowRfc1123()}%{date:formatNowRfc1123()}";
 
 /// In lower case, as those with one of the prefixes in [PREFIXES].
-const SET_BY_SPT: [&str; 11] = [
+const SET_BY_SPT: [&str; 12] = [
     "authorization",
     "connection",
     "content-length",
@@ -126,6 +126,7 @@ const SET_BY_SPT: [&str; 11] = [
     "range",
     "transfer-encoding",
     "x-amz-content-sha256",
+    "x-amz-copy-source",
     "x-amz-date",
 ];
 const PREFIXES: [&str; 2] = ["x-amz-rdma-", "x-amz-meta-spt-integrity-"];
