@@ -18,6 +18,8 @@ pub enum WorkerFile {
     Multipart,
     MultipartLifecycle,
     Tables,
+    OpTrace,
+    Timing,
 }
 
 impl WorkerFile {
@@ -39,6 +41,8 @@ impl WorkerFile {
             Self::Multipart => ("parts.upload", "csv"),
             Self::MultipartLifecycle => ("multipart.lifecycle", "csv"),
             Self::Tables => ("tables.metrics", "log"),
+            Self::OpTrace => ("op.trace", "csv"),
+            Self::Timing => ("timing.metrics", "log"),
         }
     }
 
@@ -69,6 +73,8 @@ impl WorkerFile {
             Self::Multipart,
             Self::MultipartLifecycle,
             Self::Tables,
+            Self::OpTrace,
+            Self::Timing,
         ]
         .into_iter()
         .find(|kind| kind.parts() == (stem, ext))?;

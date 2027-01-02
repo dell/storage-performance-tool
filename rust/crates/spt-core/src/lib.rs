@@ -5,6 +5,7 @@ pub mod range;
 pub mod redaction;
 mod signals;
 mod stop;
+pub mod trace;
 pub mod versions;
 mod worker_file;
 pub use signals::{Leave, Signals};

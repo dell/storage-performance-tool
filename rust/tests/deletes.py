@@ -1380,7 +1380,7 @@ def the_command_line_refuses_what_could_delete_too_much(run, work):
             ("cannot specify both --object-count and --duration", ["-n", "5", "-d", "1s"]),
             ("does not support --auto-terminate-seconds", ["--auto-terminate-seconds=5"]),
             ("Standalone DELETE cannot use load-op-shuffle", ["--engine-override=load.op.shuffle=true"]),
-            ("unsupported native setting /output/metrics/trace/persist", ["--engine-override=output.metrics.trace.persist=true"]),
+            ("Standalone DELETE cannot use generic single-item operation tracing", ["--engine-override=output.metrics.trace.persist=true"]),
             ("invalid --bucket", ["-b", "/", items]),
             ("invalid --bucket", ["-b", " //", items]),
             ("invalid run arguments", ["--delete-everything"])):

@@ -849,6 +849,65 @@ These points differ from v5:
 - `storage.driver.limit.concurrency=0`, which means no limit in v5, is refused. Set the number of
   operations that the storage should get at a time.
 
+## Write down every request
+
+`output.metrics.trace.persist=true` lets a step write a row for each of its requests to
+`op.trace.csv` in its directory, for every kind of load:
+
+```sh
+spt run read -b bench -e http://store.example:9000 -n 1000 \
+  --engine-override output.metrics.trace.persist=true
+```
+
+The file is for looking into the requests of short runs. It grows by about 100 bytes for each
+of them, and all lanes of a step write to the same one, which costs throughput. As in v5, it has no line with
+the names of its columns:
+
+| Column | Meaning |
+| ------ | ------- |
+| Endpoint | Host and port that the request went to. Empty for operations without requests of their own, files, and `s3-aws`, whose SDK chooses it |
+| Path | `/bucket/key`, up to its first comma. For a page of a listing, its prefix |
+| Operation | `CREATE`, `READ`, `UPDATE`, `STAT`, `DELETE`, `LIST` or `NOOP` |
+| Status | `SUCC`, or a kind of failure |
+| Start | Microseconds since 1970 |
+| Duration | Microseconds until the end of the answer |
+| Latency | Microseconds from the end of the request until the answer began |
+| Data latency | Microseconds from the end of the request until the data of a READ began |
+| Size | Bytes of the object that were sent, copied or received. A failed write counts all of them, but not with `s3-aws`, and a failed read none |
+
+| Status | After |
+| ------ | ----- |
+| `FAIL_IO` | A connection or an answer that broke off, or nothing at all before the time limit. Without a start, the request was never sent |
+| `FAIL_TIMEOUT` | HTTP 504 |
+| `RESP_FAIL_AUTH` | HTTP 401 and 403 |
+| `RESP_FAIL_NOT_FOUND` | HTTP 404, or an answer without the upload ID or the ETag that it needs |
+| `RESP_FAIL_SPACE` | HTTP 507 |
+| `RESP_FAIL_SVC` | Other HTTP statuses from 500, 413 and 414, or an error document that says to try again |
+| `RESP_FAIL_CLIENT` | Other HTTP statuses, or an answer about something else than the request |
+| `RESP_FAIL_CORRUPT` | Data that is not that of the object |
+| `FAIL_UNKNOWN` | A request that an [expression](#headers-and-arguments-that-change) made impossible |
+
+- Each attempt of an operation has a row, and so have the start, the parts and the end of an
+  [upload](#store-and-read-objects-in-parts). A READ in parts has a row for each of them, and one without an endpoint for the object.
+- Requests that prepare a step, look for its objects or check them have none. Operations that the end of the step cut off
+  have none either. As in v5, neither has a step that only makes objects for others, `PreconditionLoad` in scripts.
+- The rows are in no strict order. Sort them by their start if you need one.
+- With [workers](#run-a-distributed-step), `op.trace.csv` has the rows of all, one worker after the other, and `op.trace.node-NNN.csv` those of one.
+- With `s3-aws`, a request has one row, however often the SDK has tried it. With `s3-tables`, a row is
+  one file with its commit, without a path.
+- [Standalone DELETE](#measure-deletes) steps refuse the setting, as in v5. Their `delete.requests.csv` has each request.
+
+With `output.metrics.timing.persist=true`, `timing.metrics.log` in the step directory has a line for each
+operation that succeeded: its latency and its duration in microseconds, with a space between them.
+
+Differences from v5:
+
+- v5 writes two rows for each object that it reads in parts. One of them has only the time until its parts were known.
+- The row for the abort of an upload says what came of the abort. v5 repeats the failure before it there, and leaves the
+  row out if the target did not complete the upload.
+- The size of a failed READ is 0. v5 counts the bytes of the error document.
+- v5 writes the times of `output.metrics.timing.persist` to `/tmp/spt/timingMetrics_ID` on each host.
+
 ## Run several loads in one step
 
 In a script, `PipelineLoad` and `WeightedLoad` run up to 64 loads at the same
@@ -1985,8 +2044,10 @@ python3 rust/tests/differential/ranges.py rust/target/debug/spt
 python3 rust/tests/differential/multipart.py rust/target/debug/spt
 python3 rust/tests/differential/copies.py rust/target/debug/spt
 python3 rust/tests/differential/settings.py rust/target/debug/spt
+python3 rust/tests/differential/traces.py rust/target/debug/spt
 python3 rust/tests/differential/aws.py rust/target/debug/spt
 python3 rust/tests/settings.py rust/target/debug/spt
+python3 rust/tests/traces.py rust/target/debug/spt
 python3 rust/tests/examples.py rust/target/debug/spt
 python3 rust/tests/node.py rust/target/debug/spt --seconds 300
 ```

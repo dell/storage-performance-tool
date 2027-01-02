@@ -80,6 +80,9 @@ pub(crate) trait Carrier: Connection {
     fn checker(&mut self) -> Option<&mut Checker> {
         None
     }
+    /// The client of the last request, or of the next one that the lane has a
+    /// route for.
+    fn requester(&mut self) -> Option<&mut Client>;
 }
 
 /// A lane with a single client, whose connection leads to where that wants.
@@ -90,6 +93,9 @@ pub(crate) trait Direct: Connection {
     fn attempt(&mut self, _tries: u32) {}
     fn checker(&mut self) -> Option<&mut Checker> {
         None
+    }
+    fn requester(&mut self) -> Option<&mut Client> {
+        Some(self.client_mut())
     }
 }
 
@@ -132,8 +138,8 @@ impl<C: Direct> Carrier for C {
     ) -> Result<(), Trouble> {
         let client = self.client_mut();
         let sent = client.put_part::<true>(path, part, data, reply).await;
-        sent.and_then(|_| reply.check_part())
-            .map_err(|reason| (Failure::Storage, reason))
+        let stored = sent.and_then(|_| reply.check_part().inspect_err(|e| client.refute(*e)));
+        stored.map_err(|reason| (Failure::Storage, reason))
     }
 
     async fn manage(
@@ -168,5 +174,9 @@ impl<C: Direct> Carrier for C {
 
     fn checker(&mut self) -> Option<&mut Checker> {
         Direct::checker(self)
+    }
+
+    fn requester(&mut self) -> Option<&mut Client> {
+        Direct::requester(self)
     }
 }

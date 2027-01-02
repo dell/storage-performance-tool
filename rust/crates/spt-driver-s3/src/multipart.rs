@@ -228,9 +228,11 @@ impl Visitor for Reply {
 }
 
 impl Reply {
-    /// Whether the document of a good answer about a copy says something else.
-    pub(super) fn refuses_copy(&self) -> bool {
-        refusal(&self.body).is_some()
+    /// Whether the document of a good answer about a copy says that there is none.
+    pub(super) fn copied(&self) -> Result<(), RequestError> {
+        refusal(&self.body).map_or(Ok(()), |Refusal { passes, .. }| {
+            Err(RequestError::NotCopied { passes })
+        })
     }
 
     /// What the answer says about the object.
@@ -433,12 +435,17 @@ impl Client {
         action: Action<'_>,
         reply: &mut Reply,
     ) -> Result<(), RequestError> {
-        if self
-            .prepare_path("PUT", path, &[])
-            .map_err(|_| RequestError::Transport)?
-        {
-            return Err(RequestError::Transport);
-        }
+        let done = self.errand::<ACQUIRED>(path, action, reply).await;
+        self.traced(done, |()| 0)
+    }
+
+    async fn errand<const ACQUIRED: bool>(
+        &mut self,
+        path: &str,
+        action: Action<'_>,
+        reply: &mut Reply,
+    ) -> Result<(), RequestError> {
+        self.prepare_object("PUT", path, &[])?;
         if self.sender.is_some() {
             let what = match action {
                 Action::Start { headers } => What::Start { headers },

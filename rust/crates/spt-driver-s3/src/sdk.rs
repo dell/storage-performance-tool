@@ -9,6 +9,7 @@ use crate::{
     multipart::{Part, Receipt},
     options::Checksum,
     split,
+    trace::Watch,
 };
 use spt_core::range::Span;
 use spt_http::{Response, Visitor};
@@ -124,7 +125,17 @@ impl Client {
         let what = what.ok_or(RequestError::Transport)?;
         let (bucket, key) = split(path).map_err(|_| RequestError::Transport)?;
         let key = key.unwrap_or_default();
-        let response = sender.send(Call { bucket, key, what }, visit).await?;
+        let call = Call { bucket, key, what };
+        let response = match &mut self.tracer {
+            None => sender.send(call, visit).await?,
+            Some(tracer) => {
+                let mut watch = Watch::new(visit);
+                tracer.start();
+                let sent = sender.send(call, &mut watch).await;
+                tracer.stop(sent.as_ref().ok(), watch.seen);
+                sent?
+            }
+        };
         self.latency_us = response.latency_us;
         self.ttfb_us = response.ttfb_us;
         Ok(response)

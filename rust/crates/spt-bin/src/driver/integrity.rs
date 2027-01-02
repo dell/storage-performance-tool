@@ -828,6 +828,9 @@ pub(crate) trait Transport {
         bucket: &str,
         request: list::Request<'_>,
     ) -> Result<list::Page, RequestError>;
+
+    /// The answer was not what it should have been.
+    fn refute(&mut self, reason: RequestError);
 }
 
 /// The default route connects when it needs to.
@@ -850,6 +853,10 @@ impl Transport for Client {
         request: list::Request<'_>,
     ) -> Result<list::Page, RequestError> {
         Client::list::<false>(self, bucket, request).await
+    }
+
+    fn refute(&mut self, reason: RequestError) {
+        Client::refute(self, reason);
     }
 }
 
@@ -1139,20 +1146,25 @@ impl Checker {
             });
         }
         // Its digest says nothing about the selected version.
+        let mut refused = |reason| {
+            transport.refute(reason);
+            Err(self.failed((Failure::Storage, reason)))
+        };
         if !seen.can_be(&record.version) {
-            return Err(self.failed((Failure::Storage, RequestError::WrongVersion)));
+            return refused(RequestError::WrongVersion);
         }
         if !record.version.is_empty() && seen.version.is_empty() {
             self.evidence.unnamed.fetch_add(1, Relaxed);
         }
         if cut {
-            return Err(self.failed((Failure::Storage, RequestError::Transport)));
+            return refused(RequestError::Transport);
         }
         // It is intact, but was stored after the selection.
         if verdict.failure.is_none() && verdict.actual.size != record.size {
-            return Err(self.failed((Failure::Storage, RequestError::WrongSize)));
+            return refused(RequestError::WrongSize);
         }
         if verdict.failure.is_some() {
+            transport.refute(RequestError::Checksum);
             // The engine records the failed operation right after this, even
             // if its row cannot be written.
             self.step.mark_corrupt(self.shard, path);
@@ -1183,6 +1195,7 @@ impl Checker {
             .await
             .map_err(|reason| self.failed(reason))?;
         if !seen.can_be(&record.version) {
+            transport.refute(RequestError::OtherVersion);
             return Err(self.failed((Failure::Storage, RequestError::OtherVersion)));
         }
         self.evidence.succeeded(record)?;
@@ -1194,10 +1207,14 @@ impl Checker {
     async fn list(&mut self, transport: &mut impl Transport) -> Result<u64, Failure> {
         let listing = self.evidence.listing.as_ref().expect("a LIST step");
         let part = self.part.take().expect("a part of the listing");
-        let page = transport
+        let sent = transport
             .list(&listing.bucket, listing.request(&part))
-            .await
-            .and_then(|page| part.check(&page).map(|()| page))
+            .await;
+        let page = sent
+            .and_then(|page| {
+                let checked = part.check(&page).inspect_err(|e| transport.refute(*e));
+                checked.map(|()| page)
+            })
             .map_err(|reason| {
                 self.gave_up();
                 self.failed((Failure::Storage, reason))

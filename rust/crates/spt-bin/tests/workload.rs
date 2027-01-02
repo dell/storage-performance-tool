@@ -146,7 +146,6 @@ fn unsupported_workloads_fail_before_creating_steps() {
     for option in [
         "--item-type=token",
         "--output-metrics-threshold=0.5",
-        "--output-metrics-trace-persist=true",
         "--storage-driver-limit-concurrency=0",
     ] {
         let result = binary(home)

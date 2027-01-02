@@ -26,6 +26,16 @@ impl Error {
         self.reason.kind() == io::ErrorKind::Interrupted
     }
 
+    /// What the system has said, unless the file [Self::differs].
+    pub fn kind(&self) -> io::ErrorKind {
+        self.reason.kind()
+    }
+
+    /// The file has something else than it should have.
+    pub fn differs(&self) -> bool {
+        self.act == "verify"
+    }
+
     /// Whether the same operation can end well later. As in v5, it cannot if
     /// the file is not there, or SPT may not use it, or has no space.
     pub fn may_pass(&self) -> bool {
@@ -45,7 +55,7 @@ impl Error {
                 | InvalidFilename
         );
         // Nor can other content change by itself.
-        !lasts && self.act != "verify"
+        !lasts && !self.differs()
     }
 }
 

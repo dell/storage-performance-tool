@@ -16,6 +16,8 @@ mod select;
 pub mod service;
 mod signing;
 mod special;
+mod trace;
+pub use trace::status_of;
 
 pub use options::Checksum;
 use sdk::{Sdk, Sender, What};
@@ -61,6 +63,8 @@ pub struct ClientConfig {
     notes: Arc<[Note]>,
     /// Only for the steps about tags or versions of objects.
     special: Option<Arc<Special>>,
+    /// Only if the requests leave rows in the trace of a step.
+    tracing: Option<trace::Tracing>,
     /// What sends the requests about objects instead of the client itself.
     sdk: Option<Arc<dyn Sdk>>,
 }
@@ -76,6 +80,7 @@ impl ClientConfig {
             lacking: None,
             notes: Arc::default(),
             special: None,
+            tracing: None,
             sdk: None,
         };
         config.connecting()
@@ -114,10 +119,11 @@ impl ClientConfig {
 
     /// For the few requests beside the operations of a step. Neither their
     /// turns nor what they could not reach has anything to do with those, nor
-    /// has an SDK.
+    /// has an SDK or a trace.
     pub fn apart(&self) -> Self {
         let mut config = self.clone();
         config.sdk = None;
+        config.tracing = None;
         config.selection = (config.selection).map(|selection| Arc::new(selection.aside()));
         config.next = Arc::default();
         config.missed = Arc::new(Mutex::new(vec![0; config.targets.len()]));
@@ -247,6 +253,7 @@ impl ClientConfig {
             query: String::new(),
             head: String::with_capacity(768),
             unmade: None,
+            tracer: self.tracer(),
         }
     }
 }
@@ -270,6 +277,7 @@ pub struct Client {
     /// What sends the requests about objects instead. It has connections of
     /// its own.
     sender: Option<Box<dyn Sender>>,
+    tracer: Option<Box<trace::Tracer>>,
 }
 
 /// The query for a version of an object, which the latest one does not need.
@@ -368,7 +376,9 @@ pub enum RequestError {
         passes: bool,
     },
     /// The same for a copy.
-    NotCopied,
+    NotCopied {
+        passes: bool,
+    },
     /// A copy that would only replace its source, so nothing was requested.
     OntoItself,
     /// The server ignored or refused the RDMA offer.
@@ -423,7 +433,7 @@ impl fmt::Display for RequestError {
             Self::Delete(reason) => f.write_str(reason),
             Self::NoUpload => f.write_str("the answer does not name the upload that it started"),
             Self::NoETag => f.write_str("the answer has no ETag for the part"),
-            Self::NotCopied => {
+            Self::NotCopied { .. } => {
                 f.write_str("the target did not copy the object, although its status said so")
             }
             Self::OntoItself => f.write_str(
@@ -490,6 +500,9 @@ impl Client {
             let next = selection.next().await;
             let (place, address, attempt) = next.map_err(|_| "endpoint resolution failed")?;
             self.turn(place);
+            if let Some(tracer) = &mut self.tracer {
+                tracer.lead_to(address);
+            }
             let opened = self.connection.open(address).await;
             attempt.end(opened.as_ref().ok().copied());
             return opened.map(drop);
@@ -581,12 +594,18 @@ impl Client {
         body: &[u8],
         visit: &mut impl Visitor,
     ) -> Result<u64, RequestError> {
-        if self
-            .prepare_path(method, object.path, body)
-            .map_err(|_| RequestError::Transport)?
-        {
-            return Err(RequestError::Transport);
-        }
+        let sent = self.transfer::<ACQUIRED>(method, object, body, visit).await;
+        self.traced(sent, |bytes| *bytes)
+    }
+
+    async fn transfer<const ACQUIRED: bool>(
+        &mut self,
+        method: &str,
+        object: Object<'_>,
+        body: &[u8],
+        visit: &mut impl Visitor,
+    ) -> Result<u64, RequestError> {
+        self.prepare_object(method, object.path, body)?;
         if self.sender.is_some() {
             let what = What::of(method, object, body);
             let response = self.delegate(object.path, what, visit).await?;
@@ -611,13 +630,16 @@ impl Client {
         bucket: &str,
         request: list::Request<'_>,
     ) -> Result<list::Page, RequestError> {
-        // Like any request for a bucket itself.
-        if !self
-            .prepare_path("HEAD", bucket, &[])
-            .map_err(|_| RequestError::Transport)?
-        {
-            return Err(RequestError::Transport);
-        }
+        let page = self.page::<ACQUIRED>(bucket, request).await;
+        self.traced(page, |_| 0)
+    }
+
+    async fn page<const ACQUIRED: bool>(
+        &mut self,
+        bucket: &str,
+        request: list::Request<'_>,
+    ) -> Result<list::Page, RequestError> {
+        self.prepare_page(bucket, request.prefix)?;
         let mut body = list::Body::default();
         let response = if self.sender.is_some() {
             let what = Some(What::List(request));
@@ -660,14 +682,8 @@ impl Client {
         body: &[u8],
         visit: &mut impl Visitor,
     ) -> Result<spt_http::Response, RequestError> {
-        let response = self
-            .connection
-            .request_connected_visited(self.head.as_bytes(), body, visit)
-            .await
-            .map_err(|_| RequestError::Transport)?;
-        self.latency_us = response.latency_us;
-        self.ttfb_us = response.ttfb_us;
-        Ok(response)
+        let sent = self.converse(body, visit).await;
+        sent.map_err(|_| RequestError::Transport)
     }
 
     async fn send_typed<const ACQUIRED: bool>(

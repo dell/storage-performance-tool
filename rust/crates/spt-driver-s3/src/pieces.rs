@@ -315,6 +315,16 @@ impl Client {
         version: &mut String,
         pieces: Pieces<'_>,
     ) -> Result<u64, RequestError> {
+        let done = self.exchange_pieces(path, version, pieces).await;
+        self.traced(done, |bytes| *bytes)
+    }
+
+    async fn exchange_pieces(
+        &mut self,
+        path: &str,
+        version: &mut String,
+        pieces: Pieces<'_>,
+    ) -> Result<u64, RequestError> {
         let Pieces { range, task } = pieces;
         if let Task::Copy(source) = task {
             return self.copy(path, version, source).await;
@@ -330,12 +340,7 @@ impl Client {
             }
             Task::Copy(_) => unreachable!("it has its own request"),
         };
-        if self
-            .prepare_path(method, path, body)
-            .map_err(|_| RequestError::Transport)?
-        {
-            return Err(RequestError::Transport);
-        }
+        self.prepare_object(method, path, body)?;
         let by_sdk = self.sender.is_some();
         if by_sdk && (answer.is_some() || range.is_some_and(|range| !is_whole(range, body))) {
             return Err(RequestError::Transport);
@@ -355,8 +360,6 @@ impl Client {
                 &mut self.head,
             )?;
         }
-        let head = self.head.as_bytes();
-        let connection = &mut self.connection;
         let (result, named) = if by_sdk {
             let what = What::Put {
                 body,
@@ -367,25 +370,13 @@ impl Client {
             let sent = self.delegate(path, Some(what), &mut named).await;
             (sent.and_then(|response| stored(response, body)), named)
         } else if let Some((size, answer)) = &mut answer {
-            let result = connection
-                .request_connected_visited(head, body, answer)
-                .await;
-            if let Ok(response) = &result {
-                (self.latency_us, self.ttfb_us) = (response.latency_us, response.ttfb_us);
-            }
+            let result = self.converse(body, answer).await;
             let result = answer.end(result.map(drop)).map(|()| *size);
             (result, std::mem::take(&mut answer.named))
         } else {
             let mut named = Named::default();
-            let sent = connection.request_connected_visited(head, body, &mut named);
-            let result = match sent.await {
-                Ok(response) => {
-                    (self.latency_us, self.ttfb_us) = (response.latency_us, response.ttfb_us);
-                    stored(response, body)
-                }
-                Err(_) => Err(RequestError::Transport),
-            };
-            (result, named)
+            let sent = self.exchange(body, &mut named).await;
+            (sent.and_then(|response| stored(response, body)), named)
         };
         if !versions {
             return result;
@@ -428,13 +419,11 @@ impl Client {
         version: &mut String,
         source: Source<'_>,
     ) -> Result<u64, RequestError> {
-        if self
-            .prepare_path("PUT", path, &[])
-            .map_err(|_| RequestError::Transport)?
-            || !super::is_object(source.path)
-        {
+        self.prepare_object("PUT", path, &[])?;
+        if !super::is_object(source.path) {
             return Err(RequestError::Transport);
         }
+        self.expect_copy(source.size);
         let named = &mut self.query;
         named.clear();
         encode::<true>(source.path, named);
@@ -458,18 +447,10 @@ impl Client {
                 SystemTime::now(),
                 &mut self.head,
             )?;
-            let head = self.head.as_bytes();
-            let connection = &mut self.connection;
-            let sent = connection.request_connected_visited(head, &[], &mut reply);
-            let sent = sent.await;
-            if let Ok(response) = &sent {
-                (self.latency_us, self.ttfb_us) = (response.latency_us, response.ttfb_us);
-            }
-            sent.map_err(|_| RequestError::Transport)
+            self.exchange(&[], &mut reply).await
         };
         let result = match sent?.status {
-            200 | 201 | 204 if reply.reply.refuses_copy() => Err(RequestError::NotCopied),
-            200 | 201 | 204 => Ok(source.size),
+            200 | 201 | 204 => reply.reply.copied().map(|()| source.size),
             status => Err(RequestError::Http(status)),
         };
         if !source.version.is_empty() {

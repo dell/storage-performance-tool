@@ -8,7 +8,10 @@ use spt_cluster::{
     inventory::Inventory,
     session::{Artifact, Finished, Prepared, Progress, SETUP_LIMIT, StepInput},
 };
-use spt_core::{OpType, StepKind};
+use spt_core::{
+    OpType, StepKind,
+    trace::{TIMING, TRACE},
+};
 use spt_engine::Control;
 use spt_integrity::tables::{FAILURES, PERFORMANCE};
 use std::{
@@ -312,6 +315,8 @@ impl Participant {
             (Artifact::Multipart, split::PARTS),
             (Artifact::MultipartLifecycle, split::LIFECYCLE),
             (Artifact::Tables, tables::METRICS),
+            (Artifact::OpTrace, TRACE),
+            (Artifact::Timing, TIMING),
         ] {
             // The controller knows which integrity evidence it needs.
             let optional = matches!(
@@ -326,6 +331,8 @@ impl Participant {
                     | Artifact::Multipart
                     | Artifact::MultipartLifecycle
                     | Artifact::Tables
+                    | Artifact::OpTrace
+                    | Artifact::Timing
             );
             match File::open(directory.join(name)) {
                 Ok(file) => result.attach(kind, file).ok()?,

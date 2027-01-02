@@ -191,16 +191,22 @@ impl Client {
         version: &mut String,
         reply: &mut Reply,
     ) -> Result<(), RequestError> {
+        let bytes = reply.wanted.length();
+        let got = self.get_range(path, version, reply).await;
+        self.traced(got, |()| bytes)
+    }
+
+    async fn get_range(
+        &mut self,
+        path: &str,
+        version: &mut String,
+        reply: &mut Reply,
+    ) -> Result<(), RequestError> {
         let span = reply.wanted;
         let special = self.config.special.as_ref();
         let versions = special.is_some_and(|special| special.versions);
         reply.version = (versions || reply.size.is_some()).then(Named::default);
-        if self
-            .prepare_path("GET", path, &[])
-            .map_err(|_| RequestError::Transport)?
-        {
-            return Err(RequestError::Transport);
-        }
+        self.prepare_object("GET", path, &[])?;
         let result = if self.sender.is_some() {
             reply.sent = true;
             let what = What::Get {
@@ -230,14 +236,8 @@ impl Client {
                 &mut self.head,
             )?;
             reply.sent = true;
-            self.connection
-                .request_connected_visited(self.head.as_bytes(), &[], reply)
-                .await
+            self.converse(&[], reply).await
         };
-        if let Ok(response) = &result {
-            self.latency_us = response.latency_us;
-            self.ttfb_us = response.ttfb_us;
-        }
         let result = reply.judge(result).and_then(|()| {
             if let Some(named) = reply.version.take_if(|_| versions) {
                 return named.replace(version);

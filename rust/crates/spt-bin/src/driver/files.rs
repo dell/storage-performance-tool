@@ -315,6 +315,7 @@ async fn finish(
     path: &mut String,
     scratch: &mut Vec<u8>,
 ) -> Result<Sample, Failure> {
+    let (op, began) = (job.op, job.began);
     let done = tokio::task::spawn_blocking(move || {
         let result = job.run();
         (result, job.path, job.scratch)
@@ -323,6 +324,7 @@ async fn finish(
         .await
         .map_err(|_| Failure::Fatal("an operation on a file broke off".into()))?;
     (*path, *scratch) = (own, buffer);
+    plan.traces.file(op, path, began, &result);
     result.map_err(|reason| {
         if plan.retry.is_some() && reason.may_pass() {
             return Failure::Passing(reason.to_string());

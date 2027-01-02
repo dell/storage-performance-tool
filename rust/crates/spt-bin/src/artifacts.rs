@@ -7,7 +7,10 @@ use crate::driver::{
     split, tables,
 };
 use serde_json::{Value, json};
-use spt_core::WorkerFile;
+use spt_core::{
+    WorkerFile,
+    trace::{TIMING, TRACE},
+};
 use spt_engine::{Report, Stop};
 use spt_integrity::Completion;
 use spt_metrics::native::{BUCKETS_STEADY, BUCKETS_TOTAL, BucketNotes, BucketSource, Rows};
@@ -22,7 +25,7 @@ use std::{
 pub(crate) const HEADER: &str = "schema_version,engine_run_id,step_id,worker_id,contexts,terminal,selected,accepted,failed,unattempted,unresolved,terminal_results,generator_buffered,driver_queued,in_flight";
 
 /// What a step writes into its directory, beside the files of its workers.
-const RESULTS: [&str; 20] = [
+const RESULTS: [&str; 22] = [
     "config.yaml",
     "custody.json",
     "engine.build.json",
@@ -43,6 +46,8 @@ const RESULTS: [&str; 20] = [
     "range.read.csv",
     "result.xml",
     tables::METRICS,
+    TIMING,
+    TRACE,
 ];
 
 /// Create the directory of a step with its settings, of which a step with

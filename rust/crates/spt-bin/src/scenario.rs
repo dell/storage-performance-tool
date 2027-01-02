@@ -13,6 +13,7 @@ use crate::{
         serial::{Serial, Serially},
         split, stages,
         tables::Tables,
+        traces,
     },
     settings,
 };
@@ -233,6 +234,7 @@ struct ValidatedLoad {
     limits: spt_engine::Limits,
     byte_limit: Option<u64>,
     metrics: MetricsConfig,
+    traces: traces::Wanted,
 }
 
 pub struct PreparedStep {
@@ -241,6 +243,7 @@ pub struct PreparedStep {
     documents: Vec<Value>,
     kind: StepKind,
     loads: Vec<PreparedLoad>,
+    traces: traces::Traces,
 }
 
 struct PreparedLoad {
@@ -714,6 +717,7 @@ impl ValidatedLoad {
         let split = split::Settings::parse(v, op, kind)?;
         let retries = retry::parse(v, op, kind)?;
         let deletes = removal::Settings::parse(v, op, kind)?;
+        let traces = traces::Wanted::parse(v, deletes.is_some())?;
         let mut integrity = integrity::Settings::parse(v, op, kind)?;
         let mut listing = (op == OpType::List)
             .then(|| listing::Settings::parse(v))
@@ -967,6 +971,7 @@ impl ValidatedLoad {
             limits,
             byte_limit,
             metrics,
+            traces,
         })
     }
 }
@@ -1040,6 +1045,7 @@ impl ValidatedStep {
         // The later loads of a pipeline look at the objects of the first.
         let mut views = Vec::new();
         let passed_on = self.loads.last().is_some_and(|load| load.listed);
+        let traces = traces::Wanted::files(self.loads.iter().map(|load| load.traces));
         let tags = self.loads.iter().any(|load| load.tags);
         let updates = self.loads.iter().any(ValidatedLoad::updates);
         // Whether an earlier load of a pipeline looks at their buckets.
@@ -1054,7 +1060,14 @@ impl ValidatedStep {
                 || (place.hands_over() && place.index == 0 && passed_on);
             let op = load.op;
             let opened = load
-                .open(participant, views.pop(), trusted, group.as_ref(), stop)
+                .open(
+                    participant,
+                    views.pop(),
+                    trusted,
+                    group.as_ref(),
+                    &traces,
+                    stop,
+                )
                 .map_err(|error| place.explain(error))?;
             let Some(mut load) = opened else {
                 return Ok(None);
@@ -1115,6 +1128,7 @@ impl ValidatedStep {
             documents: self.documents,
             kind: self.kind,
             loads,
+            traces,
         }))
     }
 }
@@ -1141,6 +1155,7 @@ impl ValidatedLoad {
         handed: Option<Items>,
         trusted: bool,
         group: Option<&Group>,
+        traces: &traces::Traces,
         stop: &dyn Fn() -> bool,
     ) -> Result<Option<PreparedLoad>, StepError> {
         let Self {
@@ -1176,7 +1191,9 @@ impl ValidatedLoad {
             mut limits,
             byte_limit,
             metrics,
+            traces: wanted,
         } = self;
+        let traces = traces.of(wanted);
         if let Some(tables) = &tables {
             tables.ready().map_err(StepError::Configuration)?;
         }
@@ -1269,7 +1286,8 @@ impl ValidatedLoad {
             sizes.for_each(|(op, _)| *op = OpType::Stat);
         }
         let target = target
-            .map(|t| {
+            .map(|mut t| {
+                t.trace(&traces, mix.is_none().then_some(op));
                 let buckets = Targets::of(&items, op, mix.as_ref()).map_err(|e| {
                     if inventory || mix.is_some() {
                         StepError::Execution(e)
@@ -1358,6 +1376,7 @@ impl ValidatedLoad {
             tables,
             mix: mix.map(|mix| mix.with_shards(limits.shards)),
             stage: None,
+            traces,
             deletes: deletes.map(|deletes| deletes.with_shards(limits.shards)),
         };
         Ok(Some(PreparedLoad {
@@ -1428,6 +1447,8 @@ impl PreparedStep {
             .collect();
         let run = self.documents[0]["run"]["id"].as_i64();
         let id = self.id.clone();
+        let traces = self.traces.clone();
+        traces.open(&dir)?;
         let result = if self.kind.several() {
             self.run_several(&dir, &beside, control, publish, share)
         } else if self.loads[0].plan.deletes.is_some() {
@@ -1435,6 +1456,8 @@ impl PreparedStep {
         } else {
             self.run(dir.clone(), control, publish, share)
         };
+        // All lanes have ended.
+        let result = result.and(traces.finish());
         if result.is_err()
             && let Some(run) = run
             && !bound.is_empty()

@@ -108,6 +108,10 @@ impl Transport for Route<'_> {
     ) -> Result<list::Page, RequestError> {
         self.client.list::<true>(bucket, request).await
     }
+
+    fn refute(&mut self, reason: RequestError) {
+        self.client.refute(reason);
+    }
 }
 
 /// Offer an object that has versions, or a new one that gets one.
@@ -324,16 +328,16 @@ impl Connection for Lane {
                 .map_err(|_| Failure::Fatal("unsupported object size".into()))?;
             *subject = Some(Subject::Known(record));
         } else if self.mixed.is_none() {
-            let special = self.slots[self.active].client.is_special();
+            let named = self.slots[self.active].client.names_versions();
             let (path, version) = (&mut self.path, &mut self.version);
             // As in v5, other steps only name a version to delete it.
-            let size = if special || self.op == OpType::Delete {
+            let size = if named || self.op == OpType::Delete {
                 plan.items.locate(self.op, self.index, path, version)
             } else {
                 plan.items.path(self.index, path)
             };
             self.size = size.map_err(Failure::Fatal)?;
-            if special && plan.retry.is_some() {
+            if named && plan.retry.is_some() {
                 self.asked.settle(&mut self.version);
             }
         }
@@ -444,7 +448,7 @@ impl Connection for Lane {
         let special = client.is_special();
         if let Some((lane, shared)) = &mut rdma {
             let nic = self.paths.routes[slot.route].nic;
-            let sent = if special {
+            let sent = if special && client.names_versions() {
                 let version = &mut self.version;
                 Box::pin(send_named(lane, shared, nic, client, &self.path, version)).await
             } else {
@@ -527,6 +531,7 @@ impl Connection for Lane {
             }
             if let Some(reason) = self.setup_error.take() {
                 self.plan.refuse(reason);
+                slot.client.unsent(self.op, &self.path, reason);
                 if let Some((lane, shared)) = self.rdma.as_deref_mut().zip(self.paths.rdma.as_ref())
                     && reason == RequestError::RdmaPreparation
                 {
@@ -699,7 +704,7 @@ impl Carrier for Lane {
             }
         };
         let result = result.and_then(|_| {
-            let named = reply.check_part();
+            let named = reply.check_part().inspect_err(|e| client.refute(*e));
             named.map_err(|reason| (Failure::Storage, reason))
         });
         self.carried(result.is_ok(), data.len() as u64);
@@ -750,6 +755,10 @@ impl Carrier for Lane {
 
     fn checker(&mut self) -> Option<&mut Checker> {
         Some(&mut self.checked.as_deref_mut()?.0)
+    }
+
+    fn requester(&mut self) -> Option<&mut Client> {
+        Some(&mut self.slots.get_mut(self.active)?.client)
     }
 
     fn times(&self) -> [u64; 2] {

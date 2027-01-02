@@ -68,6 +68,7 @@ const ARTIFACTS: &[(&str, &str)] = &[
     ("MultipartLifecycle", "multipart.lifecycle.csv"),
     ("Multipart", "parts.upload.csv"),
     ("TablesMetrics", "tables.metrics.log"),
+    ("TimingMetrics", "timing.metrics.log"),
     ("put-remaining.csv", "put-remaining.csv"),
 ];
 

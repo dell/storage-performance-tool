@@ -254,6 +254,16 @@ copies, the item lists, the warnings, and the objects that are left. Names with 
 compared without those. The intended differences are in the
 [guide](../../README.md#find-objects-copy-them-and-name-them). `files.py` does the same for directories.
 
+## Rows about each request
+
+```sh
+python3 -B rust/tests/differential/traces.py rust/target/debug/spt
+```
+
+[traces.py](traces.py) compares `op.trace.csv`: a row for each request with its object, operation, status
+and size, and which of its times are there, for all kinds of loads, drivers and failures. Its first lines say which
+rows of v5 are different on purpose.
+
 ## Listings
 
 ```sh

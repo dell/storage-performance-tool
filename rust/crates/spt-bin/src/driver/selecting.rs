@@ -10,7 +10,7 @@ use super::{
     mixed::Choice,
 };
 use spt_driver_s3::{
-    RequestError, list,
+    Client, RequestError, list,
     multipart::{self, Action, Part},
     pieces::Pieces,
     range::Reply,
@@ -143,6 +143,10 @@ impl<C: Carrier> Carrier for Lane<C> {
 
     fn checker(&mut self) -> Option<&mut Checker> {
         self.0.checker()
+    }
+
+    fn requester(&mut self) -> Option<&mut Client> {
+        self.0.requester()
     }
 
     fn times(&self) -> [u64; 2] {

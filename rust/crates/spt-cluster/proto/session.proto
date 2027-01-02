@@ -161,6 +161,8 @@ enum Artifact {
   MULTIPART = 21;
   MULTIPART_LIFECYCLE = 22;
   TABLES = 23;
+  OP_TRACE = 24;
+  TIMING = 25;
 }
 message Fetch {
   Artifact artifact = 1;

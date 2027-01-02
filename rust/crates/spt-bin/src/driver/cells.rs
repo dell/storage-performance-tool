@@ -552,9 +552,13 @@ impl<C: Carrier> Lane<C> {
         updates: bool,
         opened: Option<Result<(), RequestError>>,
     ) -> Result<u64, RequestError> {
-        match opened {
-            Some(opened) => opened?,
-            None => self.open().await?,
+        let opened = match opened {
+            Some(opened) => opened,
+            None => self.open().await,
+        };
+        if let Err(reason) = opened {
+            self.unsent(reason);
+            return Err(reason);
         }
         let plan = self.plan.clone();
         let cells = plan.cells.as_ref().expect("a load with cells");
@@ -580,6 +584,18 @@ impl<C: Carrier> Lane<C> {
         let sent = self.carrier.pieces(&self.path, version, pieces).await;
         cells.sent.count(sent.is_ok(), true);
         sent
+    }
+
+    /// The operation ends here.
+    #[cold]
+    fn unsent(&mut self, reason: RequestError) {
+        let op = self.plan.op;
+        if let Some(client) = self.carrier.requester() {
+            client.unsent(op, &self.path, reason);
+        } else if self.plan.files.is_some() {
+            let traces = &self.plan.traces;
+            traces.local(op, &self.path, Instant::now(), None);
+        }
     }
 
     async fn open(&mut self) -> Result<(), RequestError> {
@@ -645,7 +661,10 @@ impl<C: Carrier> Connection for Lane<C> {
         let unfinished = Unfinished(&plan, index, row);
         let updates = plan.op == OpType::Update;
         let cells = plan.cells.as_ref().expect("a load with cells");
-        let opened = opened.map_err(|reason| plan.refuse(reason))?;
+        let opened = opened.map_err(|reason| {
+            self.unsent(reason);
+            plan.refuse(reason)
+        })?;
         let sample = if let Some(files) = &plan.files {
             let work = Work {
                 state: change.map_or(state, |change| state.after(&change)),

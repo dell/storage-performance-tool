@@ -261,8 +261,8 @@ impl Client {
         let mut named = Named::default();
         let result = if let Some(tags) = &special.tags {
             let tags = (method == "PUT").then_some(tags);
-            self.request_tags::<ACQUIRED>(method, path, version, tags, &mut named)
-                .await
+            let sent = self.request_tags::<ACQUIRED>(method, path, version, tags, &mut named);
+            sent.await
         } else {
             let object = Object {
                 version,
@@ -271,11 +271,18 @@ impl Client {
             self.request_object::<ACQUIRED>(method, object, body, &mut named)
                 .await
         };
-        let bytes = named.judge(version, result)?;
-        if special.versions {
-            named.replace(version)?;
-        }
-        Ok(bytes)
+        // Any other step takes the answers as they are.
+        let result = match version.is_empty() && !self.names_versions() {
+            true => result,
+            false => named.judge(version, result),
+        };
+        let result = result.and_then(|bytes| {
+            if special.versions {
+                named.replace(version)?;
+            }
+            Ok(bytes)
+        });
+        self.traced(result, |bytes| *bytes)
     }
 
     /// Like [Self::request_typed], for this version of an object if it is not
@@ -295,7 +302,7 @@ impl Client {
         let result = self
             .request_object::<ACQUIRED>(method, object, body, &mut named)
             .await;
-        named.judge(version, result)
+        self.traced(named.judge(version, result), |bytes| *bytes)
     }
 
     /// As in v5, tags do not count as bytes.
@@ -307,12 +314,7 @@ impl Client {
         tags: Option<&Document>,
         visit: &mut impl Visitor,
     ) -> Result<u64, RequestError> {
-        if self
-            .prepare_path(method, path, &[])
-            .map_err(|_| RequestError::Transport)?
-        {
-            return Err(RequestError::Transport);
-        }
+        self.prepare_object(method, path, &[])?;
         self.acquire::<ACQUIRED>().await?;
         self.query.clear();
         self.query.push_str("tagging=");

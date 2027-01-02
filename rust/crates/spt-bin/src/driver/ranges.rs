@@ -213,7 +213,7 @@ pub(super) fn passes(reason: RequestError) -> bool {
     match reason {
         Transport | Unsent | RdmaDeclined | RdmaTimeout | RdmaPreparation => true,
         // S3 says so if it fails after it has begun to copy.
-        NotCopied => true,
+        NotCopied { passes } => passes,
         RequestError::Http(507) => false,
         RequestError::Http(status) => matches!(status, 413 | 414 | 500.. | ..100),
         _ => false,
@@ -263,7 +263,12 @@ impl<C: Carrier> Lane<C> {
                 let (path, version) = (&self.path, &mut self.version);
                 self.carrier.read(path, version, reply).await
             }
-            closed => closed,
+            Err(reason) => {
+                if let Some(client) = self.carrier.requester() {
+                    client.unsent(OpType::Read, &self.path, reason);
+                }
+                Err(reason)
+            }
         };
         let received = reply.received();
         self.counts.requests += u64::from(reply.was_sent());
@@ -385,7 +390,11 @@ impl<C: Carrier> Connection for Lane<C> {
             }
             Choice::Nothing(reason) => {
                 self.counts.refused += 1;
-                Err(RequestError::NoRange(reason))
+                let reason = RequestError::NoRange(reason);
+                if let Some(client) = self.carrier.requester() {
+                    client.unsent(OpType::Read, &self.path, reason);
+                }
+                Err(reason)
             }
             Choice::Broken(reason) => return Err(Failure::Fatal(std::mem::take(reason))),
         };

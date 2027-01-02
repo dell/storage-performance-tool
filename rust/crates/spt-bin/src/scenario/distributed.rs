@@ -2,16 +2,17 @@
 //! the controller. Scatter and collection use blocking files off-runtime.
 mod custody;
 mod deletes;
+mod logs;
 mod objects;
 mod paths;
 mod ranges;
 mod receipt;
-mod uploads;
 
 use super::*;
 use crate::driver::{buckets, ranges::evidence::HEADER as RANGES, tables::Merged};
 use custody::Sum;
 use deletes::Deletion;
+use logs::Logs;
 use objects::Objects;
 use receipt::{Expected, Receipt};
 use spt_build_info::EngineBuildInfo;
@@ -24,7 +25,6 @@ use spt_core::{Signals, WorkerFile};
 use spt_integrity::{Completion, publish};
 use spt_metrics::native::{BucketSource, Contribution, FleetRow, FleetRows, StepMetrics};
 use std::{collections::HashSet, fs, io, path::Path, time::Duration};
-use uploads::Uploads;
 
 pub struct DistributedStep<'a> {
     timeout: Option<Duration>,
@@ -844,7 +844,7 @@ impl Collection {
         let mut drivers = counted::Fleet::default();
         let mut lifecycle = format!("{}\n", artifacts::HEADER);
         let mut range_rows = String::new();
-        let mut uploads = Uploads::new(dir);
+        let mut logs = Logs::new(dir);
         let mut tables = Merged::default();
         let mut in_buckets = Vec::with_capacity(slots.len());
         for (i, ((name, idle), slot)) in planned.into_iter().zip(slots).enumerate() {
@@ -901,7 +901,7 @@ impl Collection {
                 range_rows += &receipt.ranges;
             }
             if let Some(evidence) = &mut worker {
-                uploads.add(i, &name, evidence)?;
+                logs.add(i, &name, evidence)?;
                 if let Some(file) = evidence.files.remove(&Artifact::Tables) {
                     tables.add(dir, i, file)?;
                 }
@@ -961,7 +961,7 @@ impl Collection {
             }
             inputs.push((name, receipt.measurement));
         }
-        uploads.finish()?;
+        logs.finish()?;
         if complete {
             tables.leave(dir)?;
         }

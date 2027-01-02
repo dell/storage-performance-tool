@@ -92,6 +92,10 @@ pub(crate) fn nic_set(v: &Value) -> bool {
 }
 
 impl Selection {
+    pub fn clients(&mut self) -> &mut [ClientConfig] {
+        &mut self.clients
+    }
+
     /// For requests to the first endpoint beside the operations of the load.
     pub(super) fn errands(&self) -> ClientConfig {
         self.clients[0].apart()

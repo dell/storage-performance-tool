@@ -841,6 +841,8 @@ async fn collect(control: &mut Controller, step: u64) -> Result<BTreeMap<Artifac
         Multipart,
         MultipartLifecycle,
         Tables,
+        OpTrace,
+        Timing,
         DeleteJournal,
         DeleteMarks,
         Buckets,
@@ -849,7 +851,7 @@ async fn collect(control: &mut Controller, step: u64) -> Result<BTreeMap<Artifac
         let limit = match kind {
             Statistics => spt_core::WORKER_STATISTICS_LIMIT * spt_core::MOST_LOADS as u64,
             Items | Periodic | IntegrityFailures | DeleteJournal | DeleteMarks | Multipart
-            | MultipartLifecycle => 64u64 << 30,
+            | MultipartLifecycle | OpTrace | Timing => 64u64 << 30,
             Buckets => 1u64 << 30,
             _ => 16u64 << 20,
         };

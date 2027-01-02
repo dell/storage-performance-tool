@@ -213,6 +213,10 @@ jobs:
             script: |
               sudo prlimit --pid $$ --memlock=unlimited:unlimited
               python3 rust/tests/settings.py "$binary"
+          - name: Rows about each request
+            script: |
+              sudo prlimit --pid $$ --memlock=unlimited:unlimited
+              python3 rust/tests/traces.py "$binary"
           - name: Deletes
             script: |
               sudo prlimit --pid $$ --memlock=unlimited:unlimited
@@ -293,6 +297,9 @@ jobs:
           - name: Same failures, ends and lists as v5
             java: true
             script: python3 rust/tests/differential/settings.py "$binary" --jobs 4
+          - name: Same rows about each request as v5
+            java: true
+            script: python3 rust/tests/differential/traces.py "$binary" --jobs 4
           - name: Same deletes as v5
             java: true
             script: python3 rust/tests/differential/deletes.py "$binary" --jobs 2

@@ -76,6 +76,15 @@ impl Endpoint {
         self.port
     }
 
+    /// The host and port that its connections lead to, whatever name it has in
+    /// TLS.
+    pub fn authority(&self) -> String {
+        match self.host.contains(':') {
+            true => format!("[{}]:{}", self.host, self.port),
+            false => format!("{}:{}", self.host, self.port),
+        }
+    }
+
     /// Whether its connections use TLS.
     pub fn is_secure(&self) -> bool {
         self.options.tls.is_some()

@@ -130,7 +130,13 @@ impl<C: Carrier> Connection for Lane<C> {
             .list(&shards.bucket, shards.request(part))
             .await;
         let page = sent
-            .and_then(|page| part.check(&page).map(|()| page))
+            .and_then(|page| {
+                let checked = part.check(&page);
+                if let (Err(reason), Some(client)) = (checked, self.carrier.requester()) {
+                    client.refute(reason);
+                }
+                checked.map(|()| page)
+            })
             .map_err(|reason| {
                 self.fail();
                 step.plan.refuse(reason)

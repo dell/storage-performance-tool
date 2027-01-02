@@ -27,6 +27,7 @@ pub(crate) mod special;
 pub(crate) mod split;
 pub(crate) mod stages;
 pub(crate) mod tables;
+pub(crate) mod traces;
 use crate::artifacts::Note;
 use serde_json::Value;
 use spt_api::Publisher;
@@ -94,6 +95,8 @@ pub struct Plan {
     pub split: Option<split::Split>,
     /// How it would do that, also if it has no such objects.
     pub parts: Option<split::Settings>,
+    /// The requests of a client write to these by themselves.
+    pub traces: traces::Traces,
 }
 
 impl Plan {
@@ -362,6 +365,10 @@ impl carrier::Direct for Lane {
         self.client.as_mut().expect("an S3 load")
     }
 
+    fn requester(&mut self) -> Option<&mut Client> {
+        self.client.as_mut()
+    }
+
     fn attempt(&mut self, tries: u32) {
         self.asked.attempt(tries);
     }
@@ -387,17 +394,18 @@ impl Connection for Lane {
         let row = plan.row(index);
         let unfinished = Unfinished(plan, index, row);
         let special = self.client.as_ref().is_some_and(Client::is_special);
+        let named = special && self.client.as_ref().is_some_and(Client::names_versions);
         // As in v5, other steps only name the version of an object, which a
         // manifest can have, to delete it.
         let size = if self.client.is_none() && plan.files.is_some() {
             plan.items.local_path(row, &mut self.path)
-        } else if special || plan.op == OpType::Delete {
+        } else if named || plan.op == OpType::Delete {
             plan.items
                 .locate(plan.op, row, &mut self.path, &mut self.version)
         } else {
             plan.items.path(row, &mut self.path)
         };
-        if special && plan.retry.is_some() {
+        if named && plan.retry.is_some() {
             self.asked.settle(&mut self.version);
         }
         let mut size = size.map_err(Failure::Fatal)?;
@@ -497,7 +505,12 @@ pub(crate) fn note(
     let ordered = (kind == StepKind::Mixed && settings["load"]["op"]["shuffle"] == true).then_some(
         "load.op.shuffle has no effect on a mixed step, which always reads in a random order, creates objects in the order of their names, and deletes the oldest ones first",
     );
-    let idle = [idle, ordered].into_iter().flatten();
+    let timed =
+        deletes::are_asked(settings) && settings["output"]["metrics"]["timing"]["persist"] == true;
+    let timed = timed.then_some(
+        "output.metrics.timing.persist has no effect on a standalone DELETE, whose delete.requests.csv has the time of each request",
+    );
+    let idle = [idle, ordered, timed].into_iter().flatten();
     let idle = idle.map(|text| ("INFO", text.to_owned()));
     let notes: Vec<_> = notes.chain(cells::note(settings, op)).chain(idle).collect();
     crate::artifacts::note(dir, id, &notes).map_err(|_| "cannot write the notes of the step")
@@ -792,6 +805,21 @@ impl TargetSettings {
         };
         let create = op == OpType::Create && v["storage"]["targetBucket"]["provision"] == true;
         Ok(Some(Self { route, create }))
+    }
+
+    /// Have the operations of a load of this type write to `traces`. A mixed step
+    /// has several types.
+    pub(crate) fn trace(&mut self, traces: &traces::Traces, op: Option<OpType>) {
+        let Some(trace) = &traces.operations else {
+            return;
+        };
+        let clients = match &mut self.route {
+            Route::Default(config) => std::slice::from_mut(config),
+            Route::Planned(selection) => selection.clients(),
+        };
+        for client in clients {
+            *client = client.clone().traced(trace.clone(), op);
+        }
     }
 
     /// For requests before anything else is ready. They take the route that the

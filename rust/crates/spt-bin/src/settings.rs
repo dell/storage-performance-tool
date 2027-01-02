@@ -140,14 +140,6 @@ pub fn verify(v: &Value, trusted: bool) -> Result<(), String> {
     if !concat.is_null() && concat != "" {
         return Err("unsupported native setting /item/data/ranges/concat".into());
     }
-    for key in [
-        "/output/metrics/trace/persist",
-        "/output/metrics/timing/persist",
-    ] {
-        if v.pointer(key) == Some(&Value::Bool(true)) {
-            return Err(format!("unsupported native setting {key}"));
-        }
-    }
     crate::driver::stages::delay(v)?;
     let threshold = &v["output"]["metrics"]["threshold"];
     if !threshold.is_null() && threshold.as_f64() != Some(0.0) && threshold != "0" {

@@ -6,7 +6,7 @@ use spt_driver_s3_tables::{self as driver, Evidence};
 use spt_engine::{
     ByteProgress, Connection, Control, Failure, Limits, Report, Sample, Stop, Workload,
 };
-use std::{io::Read, sync::Arc};
+use std::{io::Read, sync::Arc, time::Instant};
 
 pub(crate) struct Tables(Arc<driver::Tables>);
 
@@ -50,7 +50,7 @@ struct Work {
     tables: Arc<Tables>,
 }
 
-struct Lane(driver::Lane);
+struct Lane(driver::Lane, Arc<Step>);
 
 impl Connection for Lane {
     const WAITS: bool = true;
@@ -61,12 +61,14 @@ impl Connection for Lane {
     }
 
     async fn issue(&mut self, index: u64) -> Result<Sample, Failure> {
-        let done = self.0.perform(index).await.map_err(|_| Failure::Storage)?;
-        Ok(Sample {
+        let (plan, began) = (&self.1.plan, Instant::now());
+        let done = self.0.perform(index).await.map(|done| Sample {
             bytes: done.bytes,
             latency_us: done.latency_us,
             first_byte_us: Some(done.ttfb_us),
-        })
+        });
+        plan.traces.table(plan.op, began, done.as_ref().ok());
+        done.map_err(|_| Failure::Storage)
     }
 
     fn has_failed(&mut self) -> bool {
@@ -78,11 +80,12 @@ impl Workload for Work {
     type Client = Lane;
 
     fn connect(&self, _: usize, _: usize) -> Result<Lane, String> {
-        Ok(Lane(self.tables.0.lane()))
+        Ok(Lane(self.tables.0.lane(), self.step.clone()))
     }
 
     fn record(&self, shard: usize, duration: u64, result: Option<&Sample>) {
         self.step.record(shard, duration, result);
+        self.step.plan.traces.time(duration, result);
     }
 
     fn byte_progress(&self) -> Option<ByteProgress> {

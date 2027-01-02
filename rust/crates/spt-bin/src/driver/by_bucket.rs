@@ -1,6 +1,8 @@
 //! Steps that measure each of several buckets too. Every operation is recorded
-//! twice then, and all others do nothing for it.
-use super::{Step, record};
+//! twice then, and all others do nothing for it. The same goes for steps that
+//! write down their operations.
+use super::{Step, listed_name, record};
+use spt_core::OpType;
 use spt_engine::{
     ByteProgress, Connection, Control, Failure, Limits, Report, Sample, Stop, Workload,
 };
@@ -25,6 +27,7 @@ struct Sorting<W> {
     work: Arc<W>,
     step: Arc<Step>,
     last: Arc<[Last]>,
+    writes: bool,
 }
 
 struct Lane<C> {
@@ -32,9 +35,20 @@ struct Lane<C> {
     step: Arc<Step>,
     last: Arc<[Last]>,
     shard: usize,
+    /// Nobody else has a row for the trace of the step, as there is no request.
+    writes: bool,
 }
 
 impl<C: Located> Lane<C> {
+    fn write(&self, began: Instant, result: Option<&Sample>) {
+        let plan = &self.step.plan;
+        let mixed = plan.mix.as_ref();
+        let op = mixed.map_or(plan.op, |mix| mix.operations()[mix.settled(self.shard)]);
+        let path = listed_name(self.lane.path(), plan.mock_root.as_deref());
+        let size = result.map(|sample| sample.bytes);
+        plan.traces.local(op, path, began, size);
+    }
+
     /// The engine records the operation next, on the same thread.
     fn sort(&self) {
         if let Some(buckets) = self.step.metrics.buckets() {
@@ -78,8 +92,12 @@ impl<C: Located> Connection for Lane<C> {
     }
 
     async fn issue(&mut self, index: u64) -> Result<Sample, Failure> {
+        let began = self.writes.then(Instant::now);
         let result = self.lane.issue(index).await;
         self.sort();
+        if let Some(began) = began {
+            self.write(began, result.as_ref().ok());
+        }
         result
     }
 
@@ -104,10 +122,12 @@ impl<W: Workload<Client: Located>> Workload for Sorting<W> {
             step: self.step.clone(),
             last: self.last.clone(),
             shard,
+            writes: self.writes,
         })
     }
     fn record(&self, shard: usize, duration: u64, result: Option<&Sample>) {
         self.work.record(shard, duration, result);
+        self.step.plan.traces.time(duration, result);
         if let Some(buckets) = self.step.settled_operation(shard).buckets() {
             let place = self.last[shard].0.load(Relaxed);
             let result = result.copied();
@@ -137,10 +157,13 @@ pub(crate) fn run<W: Workload<Client: Located>>(
     limits: Limits,
     control: Control,
 ) -> Result<Report, String> {
-    if step.metrics.buckets().is_none() {
+    let plan = &step.plan;
+    if step.metrics.buckets().is_none() && plan.traces.is_empty() {
         return spt_engine::run(work, limits, control);
     }
+    let asks = step.client.is_some() || step.paths.is_some() || plan.files.is_some();
     let work = Sorting {
+        writes: plan.op == OpType::Noop || !asks,
         work,
         step: step.clone(),
         last: (0..limits.shards).map(|_| Last::default()).collect(),

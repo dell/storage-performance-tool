@@ -888,23 +888,12 @@ mod fabric {
                 Some(Ok(done)) => done,
                 // An abandoned request retired its buffer and connection.
                 None if quarantined() => return Outcome::Fatal(native::QUARANTINED),
-                None => return Outcome::Failed(RequestError::RdmaTimeout),
+                None => {
+                    client.abandoned(RequestError::RdmaTimeout);
+                    return Outcome::Failed(RequestError::RdmaTimeout);
+                }
                 Some(Err(Error::Quarantined)) => return Outcome::Fatal(native::QUARANTINED),
-                Some(Err(Error::Http(status))) => {
-                    return Outcome::Failed(RequestError::Http(status));
-                }
-                Some(Err(Error::Declined)) => {
-                    return Outcome::Failed(RequestError::RdmaDeclined);
-                }
-                Some(Err(Error::Protocol)) => {
-                    return Outcome::Failed(RequestError::RdmaProtocol);
-                }
-                Some(Err(Error::Expression(what))) => {
-                    return Outcome::Failed(RequestError::Expression(what));
-                }
-                Some(Err(Error::Transport | Error::InvalidPath)) => {
-                    return Outcome::Failed(RequestError::Transport);
-                }
+                Some(Err(reason)) => return Outcome::Failed(reason.into()),
             };
             // SAFETY: the final response was read completely. Under the
             // S3-RDMA reply contract the server sends it only after its last

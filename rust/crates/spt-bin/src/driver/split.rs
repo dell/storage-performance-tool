@@ -234,6 +234,7 @@ impl Shared {
         duration: u64,
         result: Option<Sample>,
     ) {
+        self.step.plan.traces.time(duration, result.as_ref());
         self.meter(choice, path, shard, move |meters, shard| {
             record(meters, shard, duration, result.as_ref());
         });
@@ -818,7 +819,12 @@ impl<C: Carrier + by_bucket::Located> Lane<C> {
         shared.flies(shard, object.choice.as_ref(), true);
         let result = match opened {
             Ok(()) => self.carrier.manage(&object.path, action, reply).await,
-            Err(reason) => Err(reason),
+            Err(reason) => {
+                if let Some(client) = self.carrier.requester() {
+                    client.unsent(OpType::Create, &object.path, reason);
+                }
+                Err(reason)
+            }
         };
         shared.flies(shard, object.choice.as_ref(), false);
         desk.leave();
@@ -930,7 +936,16 @@ impl<C: Carrier + by_bucket::Located> Lane<C> {
         shared.flies(self.shard, choice, true);
         let carrier = &mut self.carrier;
         let sent = match (opened, &part.upload) {
-            (Err(trouble), _) => Err(trouble),
+            (Err(trouble), _) => {
+                let op = match object.creates {
+                    true => OpType::Create,
+                    false => OpType::Read,
+                };
+                if let Some(client) = carrier.requester() {
+                    client.unsent(op, &object.path, trouble.1);
+                }
+                Err(trouble)
+            }
             (Ok(()), Some(upload)) => {
                 let part = multipart::Part {
                     number: part.number + 1,
@@ -1078,6 +1093,13 @@ impl<C: Carrier + by_bucket::Located> Lane<C> {
                 plan.lose(object.index, object.row);
             }
             let sample = result.as_ref().ok().copied();
+            if !object.creates && object.parts() > 1 {
+                let result = result.as_ref().map_err(|trouble| {
+                    let reason = trouble.as_ref().map(|(_, reason)| *reason);
+                    reason.unwrap_or(RequestError::Unsent)
+                });
+                plan.traces.whole(&object.path, began, duration, result);
+            }
             let choice = object.choice.as_ref();
             shared.record(choice, &object.path, self.shard, duration, sample);
             desk.end(sample.is_some());

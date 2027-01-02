@@ -1,7 +1,7 @@
 //! S3 control messages for a registered whole-object GET or PUT. The
 //! transport owns the registration for the lifetime of the request.
 use super::{
-    Client, Object, Visitor,
+    Client, Object, RequestError, Visitor,
     signing::Unmade,
     signing::{Extended, Names, Payload, Query},
 };
@@ -40,6 +40,18 @@ pub enum Error {
 impl From<Unmade> for Error {
     fn from(Unmade(what): Unmade) -> Self {
         Self::Expression(what)
+    }
+}
+
+impl From<Error> for RequestError {
+    fn from(error: Error) -> Self {
+        match error {
+            Error::Quarantined | Error::InvalidPath | Error::Transport => Self::Transport,
+            Error::Http(status) => Self::Http(status),
+            Error::Declined => Self::RdmaDeclined,
+            Error::Protocol => Self::RdmaProtocol,
+            Error::Expression(what) => Self::Expression(what),
+        }
     }
 }
 
@@ -203,15 +215,34 @@ impl Client {
         policy: Policy,
         visit: &mut impl Visitor,
     ) -> Result<Receipt, Error> {
+        let result = self.offer(op, object, content, token, policy, visit).await;
+        let moved = result.map_err(RequestError::from);
+        let _ = self.traced(moved, |receipt| match *receipt {
+            Receipt::Transferred { bytes, .. } => bytes.into(),
+            Receipt::HttpFallback { bytes } => bytes,
+        });
+        result
+    }
+
+    async fn offer(
+        &mut self,
+        op: Operation,
+        object: Object<'_>,
+        content: &[u8],
+        token: &Token,
+        policy: Policy,
+        visit: &mut impl Visitor,
+    ) -> Result<Receipt, Error> {
         let method = match op {
             Operation::Get => "GET",
             Operation::Put => "PUT",
         };
-        if self
-            .prepare_path(method, object.path, &[])
-            .map_err(|_| Error::InvalidPath)?
+        self.prepare_object(method, object.path, &[])
+            .map_err(|_| Error::InvalidPath)?;
+        if op == Operation::Put
+            && let Some(tracer) = &mut self.tracer
         {
-            return Err(Error::InvalidPath);
+            tracer.body = token.bytes.into();
         }
         self.signer.headers(
             &self.credentials,
@@ -229,13 +260,8 @@ impl Client {
             bytes: None,
             visit,
         };
-        let response = self
-            .connection
-            .request_connected_visited(self.head.as_bytes(), &[], &mut reply)
-            .await
-            .map_err(|_| Error::Transport)?;
-        self.latency_us = response.latency_us;
-        self.ttfb_us = response.ttfb_us;
+        let sent = self.converse(&[], &mut reply).await;
+        let response = sent.map_err(|_| Error::Transport)?;
         if !(200..300).contains(&response.status) {
             return Err(Error::Http(response.status));
         }
