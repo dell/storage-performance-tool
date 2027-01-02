@@ -1288,6 +1288,31 @@ fn paths_of_files_have_several_texts() {
 }
 
 #[test]
+fn a_changing_prefix_needs_an_end() {
+    let open = |prefix: &str, radix: u32, shards: u32| {
+        let naming = json!({"type":"serial","radix":radix,"shards":shards,"prefix":prefix});
+        let plan = ItemPlan::parse(&json!({"item":{"naming":naming}}), "CREATE").unwrap();
+        plan.names().unwrap().are_open()
+    };
+    for (prefix, radix, expected) in [
+        ("${1}", 36, true),
+        ("a-${1}%{2}", 10, true),
+        ("a-#{1}b2", 36, true),
+        // No decimal number has this letter.
+        ("#{1}b2", 10, false),
+        ("#{1}B", 36, false),
+        ("${1}-2", 36, false),
+        ("${1}/", 36, false),
+        ("a${1}-${1}", 36, true),
+        ("", 36, false),
+        ("12", 36, false),
+    ] {
+        assert_eq!(open(prefix, radix, 0), expected, "{prefix}");
+        assert!(!open(prefix, radix, 3), "{prefix}");
+    }
+}
+
+#[test]
 fn generated_names_can_repeat() {
     let plan = |kind: &str, seed: i64, step: i64, radix: u32, length: u32| {
         let naming = json!({"type":kind,"seed":seed,"step":step,"radix":radix,"length":length,"prefix":"/b/"});

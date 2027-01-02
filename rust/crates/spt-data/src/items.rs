@@ -281,9 +281,6 @@ impl Once {
         if source == object && version.is_empty() {
             return;
         }
-        if self.changes {
-            self.add(object);
-        }
         self.full = self.full || self.copies.try_reserve(1).is_err();
         if !self.full {
             self.copies.push((object, source, rest));
@@ -324,8 +321,9 @@ impl Once {
         if copies.iter().any(replaces) {
             return Err("the copy of an object in the item list would replace another one that the step copies too. Choose a different item.output.path".into());
         }
+        let copied = self.changes && copies.windows(2).any(|pair| pair[0].0 == pair[1].0);
         self.seen.sort_unstable();
-        if self.seen.windows(2).all(|pair| pair[0] != pair[1]) {
+        if !copied && self.seen.windows(2).all(|pair| pair[0] != pair[1]) {
             return Ok(());
         }
         Err("the item list has an object in several rows, and the step changes the data of its objects, for which each needs one row".into())
