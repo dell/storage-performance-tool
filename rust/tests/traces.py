@@ -6,6 +6,7 @@ only difference that the setting makes: the requests stay what they are.
 
 import csv
 import json
+import re
 import resource
 import time
 from collections import Counter, namedtuple
@@ -15,6 +16,7 @@ import copies
 import data
 import endpoints
 import integrity
+import listing
 import lists
 import mixed
 import multipart
@@ -335,14 +337,18 @@ def nothing_hides_that_rows_are_missing(run, work):
         errors, counts = (r.steps[0] / "errors.log").read_text(), json.loads((r.steps[0] / "custody.json").read_text())
         assert r.code == 1 and LOST in r.output and LOST in errors and counts["lost_lines"] is True, (mode, r.output, errors, counts)
     # Another reason comes first.
-    args = lambda *more: integrity.create(work.with_name(f"{work.name}-made-{len(more)}"), 1000, "--storage-integrity-output-requireExactCount=true", ON,
+    args = lambda name, *more: integrity.create(work.with_name(f"{work.name}-made-{name}"), 1000, "--storage-integrity-output-requireExactCount=true", ON,
                                           "--output-metrics-average-persist=false", *more, size="1KB")
     with fleet(work.with_name(f"{work.name}-both"), n=2) as workers:
         for more in [], workers.args:
-            r = run(args(*more), mode="refuse-some", by=integrity.Run, stop=lambda server: server.requests > 10,
+            r = run(args(len(more), *more), mode="refuse-some", by=integrity.Run, stop=lambda server: server.requests > 10,
                     act=lambda process: resource.prlimit(workers.workers()[1] if more else process.pid, resource.RLIMIT_FSIZE, (30_000, 30_000)))
             errors = (r.steps[0] / "errors.log").read_text()
             assert r.code == 1 and "expected 1000 created objects, but 667 succeeded; " + LOST in r.output and LOST in errors, (r.output, errors)
+        r = run(args("none", *workers.args), mode="refuses", handler=Refuses, by=integrity.Run, stop=lambda server: server.requests > 10,
+                act=lambda process: resource.prlimit(workers.workers()[1], resource.RLIMIT_FSIZE, (30_000, 30_000)))
+        errors, missing = (r.steps[0] / "errors.log").read_text(), "expected 1000 created objects, but 0 succeeded"
+        assert r.code == 1 and f"no successful operations; {LOST}; {missing}" in r.output and LOST in errors and missing in errors, (r.output, errors)
     args = on("read", listed(work, stored(3000)), None, ON, TIMES)
     for weak, limit in (False, 30_000), (True, 30_000), (False, 150_000):
         # Either one of the workers has no space for its files, or the controller has none for theirs, or only for each alone.
@@ -366,6 +372,16 @@ def nothing_hides_that_rows_are_missing(run, work):
                 act=lambda process: resource.prlimit(workers.workers()[1], resource.RLIMIT_FSIZE, (30_000, 30_000)))
     errors = (r.steps[0] / "errors.log").read_text()
     assert r.code == 1 and LOST in errors and "listing" not in errors + r.output and r.custody()["accepted"] == 300, (r.output, errors)
+    # But they do not hide that one is not.
+    objects, selection = listing.named([f"d{i}/{j:03}" for i in range(5) for j in range(135)]), listing.selection(work)
+    hide = lambda number, query, text: re.sub("<Contents><Key>d3/000</Key>.*?</Contents>", "", text) if query.get("prefix") == "d3/" else text
+    with fleet(work.with_name(f"{work.name}-gap"), n=2) as workers:
+        for limit in resource.RLIM_INFINITY, 30_000:
+            r = run(listing.discover(work, "--load-op-list-max_keys=1", ON, *workers.args), objects=objects, mode=hide, by=listing.Run,
+                    stop=lambda server: server.count["LIST"] > 20,
+                    act=lambda process: resource.prlimit(workers.workers()[1], resource.RLIMIT_FSIZE, (limit, limit)))
+            assert r.code == 1 and "the listing of a worker is not whole" in r.output and listing.nothing(selection), (limit, r.output)
+            assert (LOST in r.output) == (limit == 30_000) and r.custody()["listing_gap"] is True, (limit, r.output, r.custody())
 
 
 @case
@@ -384,6 +400,12 @@ def no_workload_gets_at_the_results(run, work):
     assert r.code == 0 and len(trace(r)) == 1 and trace(r)[0].path.startswith(f"{root}/6/log"), r.output
     r = run(args(root / "7/log/../files"))
     assert r.code == 0 and (root / "7/files" / TRACE).read_bytes() and len(trace(r)) == 1, r.output
+    # A link can be there before the directory that it leads to.
+    for n, (into, prefix) in enumerate((("log/linear", "op.trace.cs"), ("log", "linear/op.trace.cs"), ("below/../log", "")), 8):
+        link = work.with_name(f"{work.name}-link-{n}")
+        link.symlink_to(root / str(n) / into)
+        r = run(args(link, *[f"--item-naming-prefix={prefix}"] * bool(prefix)))
+        assert r.work == root / str(n) and r.code == 2 and "item.output.path cannot be a directory for the results of the steps" in r.output, (r.work, r.output)
 
 
 @case

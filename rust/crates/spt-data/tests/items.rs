@@ -421,11 +421,16 @@ fn files_have_the_paths_of_v5() {
         ("/data", "/database/", "/data/database/1"),
         ("/", "a", "/a1"),
         ("", "a/", "a/1"),
+        // Without the rest of the name, this prefix would not have all of the path.
+        ("data", "data/", "data/1"),
     ] {
         let config =
             json!({"item":{"output":{"path":base},"naming":{"type":"serial","prefix":prefix}}});
         let items = Items::from_config(&config, "CREATE").unwrap();
         assert_eq!(path(&items, 0), expected, "{base} {prefix}");
+        let plan = ItemPlan::parse(&config, "CREATE").unwrap();
+        let (directory, _) = expected.rsplit_once('/').unwrap();
+        assert_eq!(plan.base_directory().unwrap(), format!("{directory}/"));
         let views = items.share(1, Told::NOTHING);
         assert_eq!(path(&views[1], 0), expected);
     }

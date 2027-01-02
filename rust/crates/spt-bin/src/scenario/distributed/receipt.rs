@@ -205,12 +205,14 @@ impl Receipt {
         });
         let (ids, ops): (Vec<_>, Vec<_>) = planned.unzip();
         let state = &rows.first().ok_or(INVALID)?["state"];
-        // The worker's log says why. Lost lines make a step fail as well.
+        // The worker's log says why. Lost lines make a step fail as well, and hide
+        // nothing that it knows of.
         let cut_short = custody["stop"] == Stop::Script.name();
+        let known = counts.found.is_some_and(|found| found.gap);
+        let ended = custody["stop"] == Stop::Exhausted.name() && counts.accepted > 0;
         let gap = op == OpType::List
             && state == "FAILED"
-            && !counts.lost
-            && (cut_short || custody["stop"] == Stop::Exhausted.name() && counts.accepted > 0)
+            && (known || cut_short || ended && !counts.lost)
             && end.terminal;
         // Only the controller judges what became of the objects.
         let removes = expected.deletes.is_some();

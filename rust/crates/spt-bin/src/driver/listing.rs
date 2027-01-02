@@ -149,6 +149,9 @@ pub(crate) fn validate(v: &Value, kind: StepKind) -> Result<(), String> {
 pub(crate) struct Found {
     pub objects: u64,
     pub delete_markers: u64,
+    /// A name that it owes is missing. Other reasons can make the step fail too,
+    /// so its custody has to say this.
+    pub gap: bool,
 }
 
 impl Found {
@@ -161,12 +164,16 @@ impl Found {
     pub fn describe(self, custody: &mut Value) {
         custody["listed_objects"] = json!(self.objects);
         custody["listed_delete_markers"] = json!(self.delete_markers);
+        if self.gap {
+            custody["listing_gap"] = json!(true);
+        }
     }
 
     pub fn read(custody: &Value) -> Option<Self> {
         Some(Self {
             objects: custody["listed_objects"].as_u64()?,
             delete_markers: custody["listed_delete_markers"].as_u64()?,
+            gap: custody["listing_gap"] == true,
         })
     }
 }
@@ -377,6 +384,7 @@ impl Listing {
         let found = Found {
             objects: page.entries.len() as u64,
             delete_markers: page.delete_markers,
+            gap: false,
         };
         self.settle(&page);
         self.objects.fetch_add(found.objects, Relaxed);
@@ -398,6 +406,7 @@ impl Listing {
         Found {
             objects: self.objects.load(Relaxed),
             delete_markers: self.delete_markers.load(Relaxed),
+            gap: false,
         }
     }
 
