@@ -1,6 +1,9 @@
 //! What a load that repeats its objects leaves out. As in v5, it does not
 //! repeat those on which an operation has failed, and ends without any other.
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::{
+    OnceLock,
+    atomic::{AtomicU64, Ordering::Relaxed},
+};
 use tokio::{sync::watch, task::yield_now};
 
 /// Turns begin after this if the indexes of the engine come before them, so
@@ -8,7 +11,8 @@ use tokio::{sync::watch, task::yield_now};
 /// number.
 const LATER: u64 = 1 << 62;
 
-/// All lanes write this, and only after a failure.
+/// All lanes write this: after a failure, or for each operation of a load whose
+/// lanes ask for every turn.
 #[repr(align(128))]
 struct Turn(AtomicU64);
 
@@ -26,6 +30,8 @@ pub(crate) struct Gone {
     over: watch::Sender<bool>,
     /// The first turn, which is that of the first row.
     first: u64,
+    /// The index of the engine in whose place the first turn came.
+    since: OnceLock<u64>,
     turn: Turn,
 }
 
@@ -40,6 +46,7 @@ impl Gone {
             left: AtomicU64::new(rows),
             over: watch::Sender::new(false),
             first: 0,
+            since: OnceLock::new(),
             turn: Turn(AtomicU64::new(0)),
         }
     }
@@ -98,13 +105,17 @@ impl Gone {
         self.left.load(Relaxed) != self.whole && (self.fresh..LATER).contains(&index)
     }
 
-    /// Have the first turn follow the indexes of the engine, of which this one
-    /// needs a turn in its place.
-    pub fn follow(&self, index: u64) {
-        if self.fresh > 0 && self.turn.0.load(Relaxed) == self.first {
-            let turn = self.first + index % self.all;
-            // Otherwise somebody else has just done so.
-            let _ = (self.turn.0).compare_exchange(self.first, turn, Relaxed, Relaxed);
+    /// Whether an operation that needs a turn can keep its index. The first of
+    /// them has the turns follow the indexes of the engine. One that comes before
+    /// it, but took longer, has an object that no turn has passed.
+    pub fn keeps(&self, index: u64, row: impl Fn(u64) -> u64) -> bool {
+        // Otherwise each operation has asked for a turn from the beginning.
+        self.fresh > 0 && {
+            let since = *self.since.get_or_init(|| {
+                (self.turn.0).store(self.first + index % self.all, Relaxed);
+                index
+            });
+            index < since && !self.has(row(index))
         }
     }
 
@@ -196,13 +207,27 @@ mod tests {
         assert!(gone.replaces(8));
         let mut before = 8;
         for index in 8..12 {
-            gone.follow(index);
+            assert!(!gone.keeps(index, row));
             let turn = gone.soon(row).unwrap();
             assert!(turn > before && row(turn) != 1 && !gone.replaces(turn));
             // They go on with the last of the three.
             assert_eq!(row(turn), [2, 0][index as usize % 2]);
             before = turn;
         }
+    }
+
+    #[test]
+    fn who_comes_late_has_the_object_of_its_index() {
+        let gone = Gone::later(6);
+        let row = |index| index % 6;
+        gone.add(2);
+        assert!(!gone.keeps(9, row));
+        assert_eq!(gone.soon(row).map(row), Some(3));
+        // These were given out before the other one.
+        assert!(gone.keeps(6, row) && gone.keeps(7, row) && !gone.keeps(8, row));
+        assert_eq!(gone.soon(row).map(row), Some(4));
+        gone.add(1);
+        assert!(!gone.keeps(7, row) && !gone.keeps(10, row));
     }
 
     #[test]
@@ -215,7 +240,7 @@ mod tests {
         assert!((0..9).all(|index| gone.replaces(index)));
         for row in 0..5 {
             let turn = gone.soon(|turn| turn % 5).unwrap();
-            assert!(turn % 5 == row && !gone.replaces(turn));
+            assert!(turn % 5 == row && !gone.replaces(turn) && !gone.keeps(row, |turn| turn % 5));
         }
     }
 }

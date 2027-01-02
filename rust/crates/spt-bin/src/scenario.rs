@@ -582,6 +582,9 @@ fn check_listed(name: &str, op: OpType) -> Result<(), String> {
 /// Each of the names that a load generates on all hosts, up to so many on each,
 /// has to be a new one, as the step changes what the objects have.
 fn check_names(shares: &[(Names, Option<u64>)]) -> Result<(), String> {
+    if shares.iter().any(|(names, _)| names.are_open()) {
+        return Err("item.naming.prefix ends with an expression that changes, so several objects could get the same name, and the step changes the data of its objects, for which each needs a name of its own. End the prefix with a character such as '-' or '/'".into());
+    }
     if spt_data::repeat_names(shares) {
         return Err("item.naming gives the same name to several objects, and the step changes the data of its objects, for which each needs a name of its own".into());
     }

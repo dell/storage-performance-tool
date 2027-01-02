@@ -428,8 +428,9 @@ def a_path_forgets_a_connection_that_comes_too_late(run, work):
     for wait in (5, 0):
         opened.clear()
         r = run(read(work, objects, "1000", "--storage-net-interfaces=lo", "--storage-net-ssl-enabled=true",
-                     "--storage-driver-limit-concurrency=1", f"--load-op-wait-limit={wait}", retry=1, limits={"time": "1s"}),
+                     "--storage-driver-limit-concurrency=1", f"--load-op-wait-limit={wait}", retry=1, repeat=True, limits={"time": "1s"}),
                 objects=objects, damage=lambda n, path: "cut" if n == 2 else "", storage=Late, env={"SSL_CERT_FILE": names[0]})
+        assert "1 of 2 objects were not used again" in (r.steps[0] / "messages.log").read_text(), (wait, r.output)
         (row,) = r.evidence()
         assert r.code == 0 and len(opened) == 3 and r.seconds < 4, (wait, r.output, opened)
         assert (row["accepted"], row["failed"], row["unresolved"], row["transport_failures"]) == (1, 1, 0, 1), row

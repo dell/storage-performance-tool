@@ -237,6 +237,7 @@ pub(crate) struct Lane<C> {
     carrier: C,
     plan: Arc<Plan>,
     rng: fastrand::Rng,
+    row: u64,
     path: String,
     version: String,
     size: usize,
@@ -338,6 +339,7 @@ impl<C: Carrier> Connection for Lane<C> {
             }
         };
         let (row, path) = (plan.row(index), &mut self.path);
+        self.row = row;
         let found = if plan.versions {
             plan.items.versioned_path(row, path, &mut self.version)
         } else {
@@ -420,6 +422,9 @@ impl<C: Carrier> Connection for Lane<C> {
         };
         self.counts.reads.count(reason);
         self.plan.refuse(reason);
+        if let Some(gone) = &self.ranges().gone {
+            gone.add(self.row);
+        }
         // The engine may have dropped the read while it opened a connection for
         // its next request.
         self.carrier.leave();
@@ -453,6 +458,7 @@ impl<W: Workload<Client: Carrier>> Workload for Ranged<W> {
             carrier: self.0.connect(shard, lane)?,
             plan: self.1.clone(),
             rng: fastrand::Rng::new(),
+            row: 0,
             path: String::with_capacity(128),
             version: String::new(),
             size: 0,

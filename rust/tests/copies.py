@@ -743,6 +743,27 @@ def some_expressions_have_one_value_for_all(run, work):
     for path in ("/fixture/%{'$'}{this.last()+1}-${1}", "/fixture/%{env:get('S3_REGION')}"):
         r = run(numbered(5, path=path, prefix="x"), env={"S3_REGION": "${this.last()+1}"})
         assert r.code == 2 and "a configuration expression gives another one in item-output-path" in r.output and not r.count["PUT"], r.output
+    for path in "${this.last()}%{env:get('S3_REGION')}", "${env:get('S3_REGION')}":
+        r = run(numbered(5, prefix=path), env={"S3_REGION": "${1}"})
+        assert r.code == 2 and "a configuration expression gives another one in item.naming.prefix" in r.output and not r.count["PUT"], r.output
+
+
+@case
+def a_changed_object_has_a_name_of_its_own(run, work):
+    out, = names(work, "out")
+    def made(prefix, *more):
+        # With this prefix, the first and the last one could both be 111.
+        naming = {"type": "serial", "seed": 0, "step": 1, "radix": 10, "prefix": "${this.last() - 1}%{12}" + prefix}
+        loads = [load("create", 11, output={"path": "/fixture"}, naming=naming), load("update", output=file(out))]
+        return run(stages.script(work, "Pipeline", loads, "--storage-driver-limit-concurrency=1", *more))
+    with fleet(work) as workers:
+        for more in [], workers.args:
+            r = made("", *more)
+            assert r.code == 1 and "item.naming.prefix ends with an expression that changes, so several objects could get the same name" in r.output and not r.count["PUT"], r.output
+    r = made("-")
+    assert r.code == 0 and len(r.objects) == 11 == len({row[0] for row in rows(out)}), (r.output, rows(out))
+    r = run(data.on("read", out, None, verify=True), objects=r.objects)
+    assert r.code == 0 and r.done()[:2] == (11, 0), (r.output, r.says())
 
 
 @case

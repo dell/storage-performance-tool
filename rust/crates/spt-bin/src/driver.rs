@@ -168,7 +168,9 @@ impl Plan {
     async fn turn(&self, index: u64) -> u64 {
         match &self.gone {
             Some(gone) if gone.replaces(index) => {
-                gone.follow(index);
+                if gone.keeps(index, |index| self.row(index)) {
+                    return index;
+                }
                 if let Some(turn) = gone.soon(|index| self.row(index)) {
                     return turn;
                 }
