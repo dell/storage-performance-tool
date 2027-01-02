@@ -22,6 +22,7 @@ import integrity
 import ranges
 import rdma_integrity
 import stages
+from endpoints import LOOKS, STORE, names
 from integrity import describe, fleet, stored
 from mixed import listing
 from options import CHECKSUMS, VERSIONING, checksum
@@ -534,6 +535,27 @@ def a_load_repeats_only_what_it_can_read(run, work):
             r = run(again("--load-step-limit-time=60s", f"--load-op-limit-rate={rate}", *more))
             counts = r.custody()
             assert r.code == 1 and counts["stop"] == "Exhausted" and 9 <= counts["failed"] <= 40, (r.output, counts)
+
+
+@case
+def a_lane_keeps_the_object_that_it_has_chosen(run, work):
+    # The first failure comes while another lane waits for an address to read a small object.
+    listed = dict(zip(sorted(stored(4)), ([("", b"x" * size, {})] for size in (10, 10, 100, 100))))
+    first, second, *large = listed
+    there = {second: listed[second], **{path: [("", b"x" * 80, {})] for path in large}}
+    def answer(name, n):
+        time.sleep(0.35 * (n == 2))
+        return ["127.0.0.1"]
+    with names(answer) as (server, _):
+        for count in 3, 9:
+            r = run(read(work, listed, STORE, LOOKS, server, "--load-op-recycle-mode=true", f"--load-op-limit-count={count}",
+                         "--storage-driver-limit-concurrency=2", part=30), objects=there)
+            # The size of the others is not that of their list, which only a read in parts finds out.
+            assert r.code == 0 and {path for kind, path, *_ in r.log if kind == "GET"} <= {first, second}, (r.output, r.log)
+            counts = r.custody()
+            # The other lane can ask for a large one again before all of its answers are there.
+            assert counts["failed"] == 2 if count == 3 else 3 <= counts["failed"] <= 6, (r.output, counts)
+            assert r.done()[0][2] == 10 * counts["accepted"], (r.output, counts)
 
 
 def drawn_out(late=lambda number, seconds: number >= 9):

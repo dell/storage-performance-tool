@@ -1118,8 +1118,13 @@ impl ValidatedLoad {
             ))
         });
         let rows = items.len().filter(|_| repeats && stage.is_none());
+        // A lane looks at the size of an object before it asks for it.
+        let turns = match payloads.split {
+            Some(_) => Gone::counted,
+            None => Gone::later,
+        };
         let plan = Plan {
-            gone: rows.filter(|_| ranges.is_none()).map(Gone::later),
+            gone: rows.filter(|_| ranges.is_none()).map(turns),
             ranges,
             shards,
             split: payloads.split.map(split::Split::new),
